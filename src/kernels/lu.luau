@@ -433,7 +433,219 @@ function lu.invertPacked(packed: PackedLU): buffer
 	return invBuf
 end
 
+local function inv2x2(a: MatrixView): buffer
+	local aBuf = a.buf
+	local base = a.offset * ELEM_BYTES
+	local a00: number, a01: number
+	local a10: number, a11: number
+
+	if a.colStride == 1 and a.rowStride == 2 then
+		a00 = buffer.readf64(aBuf, base)
+		a01 = buffer.readf64(aBuf, base + 8)
+		a10 = buffer.readf64(aBuf, base + 16)
+		a11 = buffer.readf64(aBuf, base + 24)
+	else
+		local rs = a.rowStride * ELEM_BYTES
+		local cs = a.colStride * ELEM_BYTES
+		a00 = buffer.readf64(aBuf, base)
+		a01 = buffer.readf64(aBuf, base + cs)
+		local r1 = base + rs
+		a10 = buffer.readf64(aBuf, r1)
+		a11 = buffer.readf64(aBuf, r1 + cs)
+	end
+
+	local det = a00 * a11 - a01 * a10
+	if not (math.abs(det) > PIVOT_EPS) then
+		error(
+			string.format(
+				"Matrix inversion failed: 2x2 matrix is singular or nearly singular (|det| = %.3e <= %.1e)",
+				math.abs(det),
+				PIVOT_EPS
+			)
+		)
+	end
+
+	local invDet = 1 / det
+	local outBuf = buffer.create(4 * ELEM_BYTES)
+	buffer.writef64(outBuf, 0, a11 * invDet)
+	buffer.writef64(outBuf, 8, -a01 * invDet)
+	buffer.writef64(outBuf, 16, -a10 * invDet)
+	buffer.writef64(outBuf, 24, a00 * invDet)
+	return outBuf
+end
+
+local function inv3x3(a: MatrixView): buffer
+	local aBuf = a.buf
+	local base = a.offset * ELEM_BYTES
+	local a00: number, a01: number, a02: number
+	local a10: number, a11: number, a12: number
+	local a20: number, a21: number, a22: number
+
+	if a.colStride == 1 and a.rowStride == 3 then
+		a00 = buffer.readf64(aBuf, base)
+		a01 = buffer.readf64(aBuf, base + 8)
+		a02 = buffer.readf64(aBuf, base + 16)
+		a10 = buffer.readf64(aBuf, base + 24)
+		a11 = buffer.readf64(aBuf, base + 32)
+		a12 = buffer.readf64(aBuf, base + 40)
+		a20 = buffer.readf64(aBuf, base + 48)
+		a21 = buffer.readf64(aBuf, base + 56)
+		a22 = buffer.readf64(aBuf, base + 64)
+	else
+		local rs = a.rowStride * ELEM_BYTES
+		local cs = a.colStride * ELEM_BYTES
+		local cs2 = cs + cs
+		a00 = buffer.readf64(aBuf, base)
+		a01 = buffer.readf64(aBuf, base + cs)
+		a02 = buffer.readf64(aBuf, base + cs2)
+		local r1 = base + rs
+		a10 = buffer.readf64(aBuf, r1)
+		a11 = buffer.readf64(aBuf, r1 + cs)
+		a12 = buffer.readf64(aBuf, r1 + cs2)
+		local r2 = r1 + rs
+		a20 = buffer.readf64(aBuf, r2)
+		a21 = buffer.readf64(aBuf, r2 + cs)
+		a22 = buffer.readf64(aBuf, r2 + cs2)
+	end
+
+	local c00 = a11 * a22 - a12 * a21
+	local c01 = a12 * a20 - a10 * a22
+	local c02 = a10 * a21 - a11 * a20
+	local det = a00 * c00 + a01 * c01 + a02 * c02
+
+	if not (math.abs(det) > PIVOT_EPS) then
+		error(
+			string.format(
+				"Matrix inversion failed: 3x3 matrix is singular or nearly singular (|det| = %.3e <= %.1e)",
+				math.abs(det),
+				PIVOT_EPS
+			)
+		)
+	end
+
+	local invDet = 1 / det
+	local outBuf = buffer.create(9 * ELEM_BYTES)
+	buffer.writef64(outBuf, 0, c00 * invDet)
+	buffer.writef64(outBuf, 8, (a02 * a21 - a01 * a22) * invDet)
+	buffer.writef64(outBuf, 16, (a01 * a12 - a02 * a11) * invDet)
+	buffer.writef64(outBuf, 24, c01 * invDet)
+	buffer.writef64(outBuf, 32, (a00 * a22 - a02 * a20) * invDet)
+	buffer.writef64(outBuf, 40, (a02 * a10 - a00 * a12) * invDet)
+	buffer.writef64(outBuf, 48, c02 * invDet)
+	buffer.writef64(outBuf, 56, (a01 * a20 - a00 * a21) * invDet)
+	buffer.writef64(outBuf, 64, (a00 * a11 - a01 * a10) * invDet)
+	return outBuf
+end
+
+local function inv4x4(a: MatrixView): buffer
+	local aBuf = a.buf
+	local base = a.offset * ELEM_BYTES
+	local a00: number, a01: number, a02: number, a03: number
+	local a10: number, a11: number, a12: number, a13: number
+	local a20: number, a21: number, a22: number, a23: number
+	local a30: number, a31: number, a32: number, a33: number
+
+	if a.colStride == 1 and a.rowStride == 4 then
+		a00 = buffer.readf64(aBuf, base)
+		a01 = buffer.readf64(aBuf, base + 8)
+		a02 = buffer.readf64(aBuf, base + 16)
+		a03 = buffer.readf64(aBuf, base + 24)
+		a10 = buffer.readf64(aBuf, base + 32)
+		a11 = buffer.readf64(aBuf, base + 40)
+		a12 = buffer.readf64(aBuf, base + 48)
+		a13 = buffer.readf64(aBuf, base + 56)
+		a20 = buffer.readf64(aBuf, base + 64)
+		a21 = buffer.readf64(aBuf, base + 72)
+		a22 = buffer.readf64(aBuf, base + 80)
+		a23 = buffer.readf64(aBuf, base + 88)
+		a30 = buffer.readf64(aBuf, base + 96)
+		a31 = buffer.readf64(aBuf, base + 104)
+		a32 = buffer.readf64(aBuf, base + 112)
+		a33 = buffer.readf64(aBuf, base + 120)
+	else
+		local rs = a.rowStride * ELEM_BYTES
+		local cs = a.colStride * ELEM_BYTES
+		local cs2 = cs + cs
+		local cs3 = cs2 + cs
+		a00 = buffer.readf64(aBuf, base)
+		a01 = buffer.readf64(aBuf, base + cs)
+		a02 = buffer.readf64(aBuf, base + cs2)
+		a03 = buffer.readf64(aBuf, base + cs3)
+		local r1 = base + rs
+		a10 = buffer.readf64(aBuf, r1)
+		a11 = buffer.readf64(aBuf, r1 + cs)
+		a12 = buffer.readf64(aBuf, r1 + cs2)
+		a13 = buffer.readf64(aBuf, r1 + cs3)
+		local r2 = r1 + rs
+		a20 = buffer.readf64(aBuf, r2)
+		a21 = buffer.readf64(aBuf, r2 + cs)
+		a22 = buffer.readf64(aBuf, r2 + cs2)
+		a23 = buffer.readf64(aBuf, r2 + cs3)
+		local r3 = r2 + rs
+		a30 = buffer.readf64(aBuf, r3)
+		a31 = buffer.readf64(aBuf, r3 + cs)
+		a32 = buffer.readf64(aBuf, r3 + cs2)
+		a33 = buffer.readf64(aBuf, r3 + cs3)
+	end
+
+	local s0 = a00 * a11 - a10 * a01
+	local s1 = a00 * a12 - a10 * a02
+	local s2 = a00 * a13 - a10 * a03
+	local s3 = a01 * a12 - a11 * a02
+	local s4 = a01 * a13 - a11 * a03
+	local s5 = a02 * a13 - a12 * a03
+
+	local c5 = a22 * a33 - a32 * a23
+	local c4 = a21 * a33 - a31 * a23
+	local c3 = a21 * a32 - a31 * a22
+	local c2 = a20 * a33 - a30 * a23
+	local c1 = a20 * a32 - a30 * a22
+	local c0 = a20 * a31 - a30 * a21
+
+	local det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+	if not (math.abs(det) > PIVOT_EPS) then
+		error(
+			string.format(
+				"Matrix inversion failed: 4x4 matrix is singular or nearly singular (|det| = %.3e <= %.1e)",
+				math.abs(det),
+				PIVOT_EPS
+			)
+		)
+	end
+
+	local invDet = 1 / det
+	local outBuf = buffer.create(16 * ELEM_BYTES)
+	buffer.writef64(outBuf, 0, (a11 * c5 - a12 * c4 + a13 * c3) * invDet)
+	buffer.writef64(outBuf, 8, (-a01 * c5 + a02 * c4 - a03 * c3) * invDet)
+	buffer.writef64(outBuf, 16, (a31 * s5 - a32 * s4 + a33 * s3) * invDet)
+	buffer.writef64(outBuf, 24, (-a21 * s5 + a22 * s4 - a23 * s3) * invDet)
+
+	buffer.writef64(outBuf, 32, (-a10 * c5 + a12 * c2 - a13 * c1) * invDet)
+	buffer.writef64(outBuf, 40, (a00 * c5 - a02 * c2 + a03 * c1) * invDet)
+	buffer.writef64(outBuf, 48, (-a30 * s5 + a32 * s2 - a33 * s1) * invDet)
+	buffer.writef64(outBuf, 56, (a20 * s5 - a22 * s2 + a23 * s1) * invDet)
+
+	buffer.writef64(outBuf, 64, (a10 * c4 - a11 * c2 + a13 * c0) * invDet)
+	buffer.writef64(outBuf, 72, (-a00 * c4 + a01 * c2 - a03 * c0) * invDet)
+	buffer.writef64(outBuf, 80, (a30 * s4 - a31 * s2 + a33 * s0) * invDet)
+	buffer.writef64(outBuf, 88, (-a20 * s4 + a21 * s2 - a23 * s0) * invDet)
+
+	buffer.writef64(outBuf, 96, (-a10 * c3 + a11 * c1 - a12 * c0) * invDet)
+	buffer.writef64(outBuf, 104, (a00 * c3 - a01 * c1 + a02 * c0) * invDet)
+	buffer.writef64(outBuf, 112, (-a30 * s3 + a31 * s1 - a32 * s0) * invDet)
+	buffer.writef64(outBuf, 120, (a20 * s3 - a21 * s1 + a22 * s0) * invDet)
+	return outBuf
+end
+
 function lu.inv(a: MatrixView): buffer
+	local n = a.rows
+	if n == 4 then
+		return inv4x4(a)
+	elseif n == 3 then
+		return inv3x3(a)
+	elseif n == 2 then
+		return inv2x2(a)
+	end
 	local packed = lu.factorize(a)
 	local invBuf = lu.invertPacked(packed)
 	lu.releasePacked(packed)

@@ -588,15 +588,6 @@ local function microKernel8x16(
 	local s7_8, s7_9, s7_10, s7_11, s7_12, s7_13, s7_14, s7_15 = 0, 0, 0, 0, 0, 0, 0, 0
 
 	for kOff = 0, kBytes - 8, 8 do
-		local a0 = buffer.readf64(aBuf, r0 + kOff)
-		local a1 = buffer.readf64(aBuf, r1 + kOff)
-		local a2 = buffer.readf64(aBuf, r2 + kOff)
-		local a3 = buffer.readf64(aBuf, r3 + kOff)
-		local a4 = buffer.readf64(aBuf, r4 + kOff)
-		local a5 = buffer.readf64(aBuf, r5 + kOff)
-		local a6 = buffer.readf64(aBuf, r6 + kOff)
-		local a7 = buffer.readf64(aBuf, r7 + kOff)
-
 		local b0 = buffer.readf64(btBuf, q0 + kOff)
 		local b1 = buffer.readf64(btBuf, q1 + kOff)
 		local b2 = buffer.readf64(btBuf, q2 + kOff)
@@ -614,45 +605,53 @@ local function microKernel8x16(
 		local b14 = buffer.readf64(btBuf, q14 + kOff)
 		local b15 = buffer.readf64(btBuf, q15 + kOff)
 
-		s0_0 += a0 * b0; s0_1 += a0 * b1; s0_2 += a0 * b2; s0_3 += a0 * b3
-		s0_4 += a0 * b4; s0_5 += a0 * b5; s0_6 += a0 * b6; s0_7 += a0 * b7
-		s0_8 += a0 * b8; s0_9 += a0 * b9; s0_10 += a0 * b10; s0_11 += a0 * b11
-		s0_12 += a0 * b12; s0_13 += a0 * b13; s0_14 += a0 * b14; s0_15 += a0 * b15
+		local a = buffer.readf64(aBuf, r0 + kOff)
+		s0_0 += a * b0; s0_1 += a * b1; s0_2 += a * b2; s0_3 += a * b3
+		s0_4 += a * b4; s0_5 += a * b5; s0_6 += a * b6; s0_7 += a * b7
+		s0_8 += a * b8; s0_9 += a * b9; s0_10 += a * b10; s0_11 += a * b11
+		s0_12 += a * b12; s0_13 += a * b13; s0_14 += a * b14; s0_15 += a * b15
 
-		s1_0 += a1 * b0; s1_1 += a1 * b1; s1_2 += a1 * b2; s1_3 += a1 * b3
-		s1_4 += a1 * b4; s1_5 += a1 * b5; s1_6 += a1 * b6; s1_7 += a1 * b7
-		s1_8 += a1 * b8; s1_9 += a1 * b9; s1_10 += a1 * b10; s1_11 += a1 * b11
-		s1_12 += a1 * b12; s1_13 += a1 * b13; s1_14 += a1 * b14; s1_15 += a1 * b15
+		a = buffer.readf64(aBuf, r1 + kOff)
+		s1_0 += a * b0; s1_1 += a * b1; s1_2 += a * b2; s1_3 += a * b3
+		s1_4 += a * b4; s1_5 += a * b5; s1_6 += a * b6; s1_7 += a * b7
+		s1_8 += a * b8; s1_9 += a * b9; s1_10 += a * b10; s1_11 += a * b11
+		s1_12 += a * b12; s1_13 += a * b13; s1_14 += a * b14; s1_15 += a * b15
 
-		s2_0 += a2 * b0; s2_1 += a2 * b1; s2_2 += a2 * b2; s2_3 += a2 * b3
-		s2_4 += a2 * b4; s2_5 += a2 * b5; s2_6 += a2 * b6; s2_7 += a2 * b7
-		s2_8 += a2 * b8; s2_9 += a2 * b9; s2_10 += a2 * b10; s2_11 += a2 * b11
-		s2_12 += a2 * b12; s2_13 += a2 * b13; s2_14 += a2 * b14; s2_15 += a2 * b15
+		a = buffer.readf64(aBuf, r2 + kOff)
+		s2_0 += a * b0; s2_1 += a * b1; s2_2 += a * b2; s2_3 += a * b3
+		s2_4 += a * b4; s2_5 += a * b5; s2_6 += a * b6; s2_7 += a * b7
+		s2_8 += a * b8; s2_9 += a * b9; s2_10 += a * b10; s2_11 += a * b11
+		s2_12 += a * b12; s2_13 += a * b13; s2_14 += a * b14; s2_15 += a * b15
 
-		s3_0 += a3 * b0; s3_1 += a3 * b1; s3_2 += a3 * b2; s3_3 += a3 * b3
-		s3_4 += a3 * b4; s3_5 += a3 * b5; s3_6 += a3 * b6; s3_7 += a3 * b7
-		s3_8 += a3 * b8; s3_9 += a3 * b9; s3_10 += a3 * b10; s3_11 += a3 * b11
-		s3_12 += a3 * b12; s3_13 += a3 * b13; s3_14 += a3 * b14; s3_15 += a3 * b15
+		a = buffer.readf64(aBuf, r3 + kOff)
+		s3_0 += a * b0; s3_1 += a * b1; s3_2 += a * b2; s3_3 += a * b3
+		s3_4 += a * b4; s3_5 += a * b5; s3_6 += a * b6; s3_7 += a * b7
+		s3_8 += a * b8; s3_9 += a * b9; s3_10 += a * b10; s3_11 += a * b11
+		s3_12 += a * b12; s3_13 += a * b13; s3_14 += a * b14; s3_15 += a * b15
 
-		s4_0 += a4 * b0; s4_1 += a4 * b1; s4_2 += a4 * b2; s4_3 += a4 * b3
-		s4_4 += a4 * b4; s4_5 += a4 * b5; s4_6 += a4 * b6; s4_7 += a4 * b7
-		s4_8 += a4 * b8; s4_9 += a4 * b9; s4_10 += a4 * b10; s4_11 += a4 * b11
-		s4_12 += a4 * b12; s4_13 += a4 * b13; s4_14 += a4 * b14; s4_15 += a4 * b15
+		a = buffer.readf64(aBuf, r4 + kOff)
+		s4_0 += a * b0; s4_1 += a * b1; s4_2 += a * b2; s4_3 += a * b3
+		s4_4 += a * b4; s4_5 += a * b5; s4_6 += a * b6; s4_7 += a * b7
+		s4_8 += a * b8; s4_9 += a * b9; s4_10 += a * b10; s4_11 += a * b11
+		s4_12 += a * b12; s4_13 += a * b13; s4_14 += a * b14; s4_15 += a * b15
 
-		s5_0 += a5 * b0; s5_1 += a5 * b1; s5_2 += a5 * b2; s5_3 += a5 * b3
-		s5_4 += a5 * b4; s5_5 += a5 * b5; s5_6 += a5 * b6; s5_7 += a5 * b7
-		s5_8 += a5 * b8; s5_9 += a5 * b9; s5_10 += a5 * b10; s5_11 += a5 * b11
-		s5_12 += a5 * b12; s5_13 += a5 * b13; s5_14 += a5 * b14; s5_15 += a5 * b15
+		a = buffer.readf64(aBuf, r5 + kOff)
+		s5_0 += a * b0; s5_1 += a * b1; s5_2 += a * b2; s5_3 += a * b3
+		s5_4 += a * b4; s5_5 += a * b5; s5_6 += a * b6; s5_7 += a * b7
+		s5_8 += a * b8; s5_9 += a * b9; s5_10 += a * b10; s5_11 += a * b11
+		s5_12 += a * b12; s5_13 += a * b13; s5_14 += a * b14; s5_15 += a * b15
 
-		s6_0 += a6 * b0; s6_1 += a6 * b1; s6_2 += a6 * b2; s6_3 += a6 * b3
-		s6_4 += a6 * b4; s6_5 += a6 * b5; s6_6 += a6 * b6; s6_7 += a6 * b7
-		s6_8 += a6 * b8; s6_9 += a6 * b9; s6_10 += a6 * b10; s6_11 += a6 * b11
-		s6_12 += a6 * b12; s6_13 += a6 * b13; s6_14 += a6 * b14; s6_15 += a6 * b15
+		a = buffer.readf64(aBuf, r6 + kOff)
+		s6_0 += a * b0; s6_1 += a * b1; s6_2 += a * b2; s6_3 += a * b3
+		s6_4 += a * b4; s6_5 += a * b5; s6_6 += a * b6; s6_7 += a * b7
+		s6_8 += a * b8; s6_9 += a * b9; s6_10 += a * b10; s6_11 += a * b11
+		s6_12 += a * b12; s6_13 += a * b13; s6_14 += a * b14; s6_15 += a * b15
 
-		s7_0 += a7 * b0; s7_1 += a7 * b1; s7_2 += a7 * b2; s7_3 += a7 * b3
-		s7_4 += a7 * b4; s7_5 += a7 * b5; s7_6 += a7 * b6; s7_7 += a7 * b7
-		s7_8 += a7 * b8; s7_9 += a7 * b9; s7_10 += a7 * b10; s7_11 += a7 * b11
-		s7_12 += a7 * b12; s7_13 += a7 * b13; s7_14 += a7 * b14; s7_15 += a7 * b15
+		a = buffer.readf64(aBuf, r7 + kOff)
+		s7_0 += a * b0; s7_1 += a * b1; s7_2 += a * b2; s7_3 += a * b3
+		s7_4 += a * b4; s7_5 += a * b5; s7_6 += a * b6; s7_7 += a * b7
+		s7_8 += a * b8; s7_9 += a * b9; s7_10 += a * b10; s7_11 += a * b11
+		s7_12 += a * b12; s7_13 += a * b13; s7_14 += a * b14; s7_15 += a * b15
 	end
 
 	storeRow16(oBuf, oBase, oColStep, outContiguous, isFirst, s0_0, s0_1, s0_2, s0_3, s0_4, s0_5, s0_6, s0_7, s0_8, s0_9, s0_10, s0_11, s0_12, s0_13, s0_14, s0_15)
@@ -817,11 +816,13 @@ function blas.gemmFastInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 	local n16 = n - (n % 16)
 	local n4 = n - (n % 4)
 
-	-- L1 cache tiling along the K dimension (KC = 64 => 8*64 + 16*64 = 12 KB working set)
-	for k0 = 0, p - 1, KC do
+	-- For p <= 512, accumulate along the full K dimension in a single pass to avoid C reload/store overhead.
+	-- For larger p, tile along K (KC = 64) to keep the working set in L1 cache.
+	local kStep = if p <= 512 then p else KC
+	for k0 = 0, p - 1, kStep do
 		local kLen = p - k0
-		if kLen > KC then
-			kLen = KC
+		if kLen > kStep then
+			kLen = kStep
 		end
 		local kBytes = kLen * ELEM_BYTES
 		local k4Bytes = (kLen - (kLen % 4)) * ELEM_BYTES

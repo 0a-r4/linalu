@@ -612,8 +612,16 @@ function Matrix.solve(A: Matrix, b: Matrix): Matrix
 end
 
 function Matrix.inv(self: Matrix): Matrix
-	assertSquare(self, "inv")
 	local n = self.rows
+	if n ~= self.cols then
+		error(
+			string.format(
+				"Matrix dimension mismatch: inv requires a square matrix, got (%dx%d)",
+				n,
+				self.cols
+			)
+		)
+	end
 	local invBuf = lu.inv(self)
 	return createView(invBuf, n, n, 0, n, 1)
 end

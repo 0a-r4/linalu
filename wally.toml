@@ -1,6 +1,6 @@
 [package]
 name = "0a-r4/linalu"
-version = "0.1.2"
+version = "0.1.3"
 description = "High-performance, zero-dependency general-purpose linear algebra library for Luau built on f64 buffers"
 license = "MIT"
 registry = "https://github.com/UpliftGames/wally-index"

@@ -379,6 +379,7 @@ local function testBLAS(): ()
 			{ m = 16, p = 16, n = 16, label = "16x16 exact" },
 			{ m = 21, p = 67, n = 39, label = "21x67x39 all 6 tail regions + multi-KC" },
 			{ m = 70, p = 70, n = 70, label = "70x70 multi-KC" },
+			{ m = 17, p = 515, n = 19, label = "17x515x19 p > 512 multi-KC tiling" },
 		}
 
 		for idx, tc in cases do
@@ -526,6 +527,40 @@ local function testLUAndSolvers(): ()
 
 		assertNear(A:det(), 8, "4x4 det(A)")
 		assertNear(A:det() * Ainv:det(), 1, "4x4 det(A) * det(A^-1) == 1")
+	end
+
+	-- 2x2 fast-path inv (contiguous, strided, singular, NaN) and strided 4x4 inv
+	do
+		local A2 = Matrix.from2D({
+			{ 4, 7 },
+			{ 2, 6 },
+		})
+		local A2inv = A2:inv()
+		assertMatricesNear(A2 * A2inv, Matrix.eye(2), "2x2 A * A:inv() == I")
+		assertMatricesNear(A2inv * A2, Matrix.eye(2), "2x2 A:inv() * A == I")
+
+		local A2t = A2:transpose()
+		assert(not A2t:isContiguous(), "A2t must be non-contiguous")
+		local A2tInv = A2t:inv()
+		assertMatricesNear(A2t * A2tInv, Matrix.eye(2), "strided 2x2 A^T * inv == I")
+
+		assertThrows(function() Matrix.from2D({ { 1, 2 }, { 2, 4 } }):inv() end, "singular 2x2 inv()")
+		assertThrows(function() Matrix.from2D({ { 1, 0 }, { 0, 1e-13 } }):inv() end, "nearly singular 2x2 inv()")
+		assertThrows(function() Matrix.from2D({ { 0 / 0, 1 }, { 1, 2 } }):inv() end, "NaN 2x2 inv()")
+
+		local big4 = Matrix.from2D({
+			{ 9, 9, 9, 9, 9, 9 },
+			{ 9, 2, 1, 1, 0, 9 },
+			{ 9, 4, 3, 3, 1, 9 },
+			{ 9, 8, 7, 9, 5, 9 },
+			{ 9, 6, 7, 9, 8, 9 },
+			{ 9, 9, 9, 9, 9, 9 },
+		})
+		local A4_view = big4:slice(2, 2, 5, 5):transpose()
+		assert(not A4_view:isContiguous(), "A4_view must be non-contiguous")
+		local A4_view_inv = A4_view:inv()
+		assertMatricesNear(A4_view * A4_view_inv, Matrix.eye(4), "strided 4x4 A_view * inv == I")
+		assertMatricesNear(A4_view_inv * A4_view, Matrix.eye(4), "strided 4x4 inv * A_view == I")
 	end
 
 	do
