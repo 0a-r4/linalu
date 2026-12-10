@@ -67,7 +67,9 @@ jobs:
           fi
 
           echo "version=$WALLY_VER" >> "$GITHUB_OUTPUT"
-          if [[ "$WALLY_VER" == *-* ]]; then
+          TAG_MSG=$(git tag -n99 "$RAW_TAG" 2>/dev/null || true)
+          COMMIT_MSG=$(git log -1 --pretty=%B 2>/dev/null || true)
+          if [[ "$WALLY_VER" == *-* ]] || echo "$TAG_MSG $COMMIT_MSG" | grep -qiE 'pre-?release'; then
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
           else
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
