@@ -35,7 +35,7 @@ jobs:
       - name: Install toolchain
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
-        run: rokit install
+        run: rokit install --no-trust-check
 
       - name: Run tests
         run: lute run tests/run_all.luau
@@ -91,7 +91,7 @@ jobs:
       - name: Install toolchain
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
-        run: rokit install
+        run: rokit install --no-trust-check
 
       - name: Configure Wally auth & publish
         env:
@@ -126,7 +126,7 @@ jobs:
       - name: Install toolchain
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
-        run: rokit install
+        run: rokit install --no-trust-check
 
       - name: Authenticate & publish to Pesde
         env:
