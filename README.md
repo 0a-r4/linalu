@@ -4,8 +4,9 @@ A performance-oriented linear algebra library for Luau.
 
 ## Documentation
 
-- [Getting Started](./docs/getting-started.md) - Installation (Wally, pesde, GitHub) and quick start guide
-- [API Reference](./docs/api/index.md) - Types, constructors, views, operations, and decompositions
+- [Documentation Home](https://0a-r4.github.io/linalu/) - Overview and feature highlights
+- [Getting Started](https://0a-r4.github.io/linalu/getting-started) - Installation (Wally, pesde, GitHub) and quick start guide
+- [API Reference](https://0a-r4.github.io/linalu/api/) - Types, constructors, views, operations, and decompositions
 
 ## Features
 
@@ -21,7 +22,7 @@ A performance-oriented linear algebra library for Luau.
 - **pesde (Luau / Lute / Roblox):** `pesde add 0a_r4/linalu`
 - **GitHub:** Clone `https://github.com/0a-r4/linalu.git` and copy `src/` into your project
 
-See the [Getting Started](./docs/getting-started.md) guide for full setup details.
+See the [Getting Started](https://0a-r4.github.io/linalu/getting-started) guide for full setup details.
 
 ### Example
 

@@ -2,6 +2,7 @@ import { defineConfig } from 'vitepress'
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
+  base: '/linalu/',
   lang: 'en-US',
   title: 'Linalu',
   description: 'A performance-oriented linear algebra library for Luau.',
