@@ -1,0 +1,30 @@
+[package]
+name = "0a-r4/linalu"
+version = "0.1.0"
+description = "High-performance, zero-dependency general-purpose linear algebra library for Luau built on f64 buffers"
+license = "MIT"
+registry = "https://github.com/UpliftGames/wally-index"
+realm = "shared"
+exclude = [
+	"node_modules",
+	"node_modules/**",
+	"docs",
+	"docs/**",
+	"tests",
+	"tests/**",
+	".clinerules",
+	".clinerules/**",
+	".git",
+	".git/**",
+	".gitignore",
+	".luaurc",
+	"package.json",
+	"package-lock.json",
+	"pesde.toml",
+	"rokit.toml",
+	"package.tar.gz",
+]
+
+[dependencies]
+
+

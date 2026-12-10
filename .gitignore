@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+Packages/
+DevPackages/
+luau_packages/
+lune_packages/
+roblox_packages/
+
+# VitePress build & cache
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+
+# Rojo / Roblox build artifacts
+*.rbxl
+*.rbxlx
+*.rbxm
+*.rbxmx
+sourcemap.json
+
+# Package tarballs / archives
+*.tar.gz
+*.tgz
+*.zip
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

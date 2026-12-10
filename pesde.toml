@@ -1,0 +1,19 @@
+name = "0a_r4/linalu"
+version = "0.1.0"
+description = "High-performance, zero-dependency general-purpose linear algebra library for Luau built on f64 buffers"
+repository = "https://github.com/0a-r4/linalu"
+license = "MIT"
+includes = [
+	"src/**",
+	"pesde.toml",
+	"README.md",
+	"LICENSE",
+]
+
+[target]
+environment = "luau"
+lib = "src/init.luau"
+
+[indices]
+default = "https://github.com/pesde-pkg/index"
+
