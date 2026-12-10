@@ -1,5 +1,6 @@
 --!strict
 --!native
+--!optimize 2
 
 local blas = require("./blas")
 local scratch = require("./scratch")
@@ -10,8 +11,73 @@ local ELEM_BYTES = 8
 local CONVERGE_EPS = 1e-12
 local ZERO_SIGMA_EPS = 1e-14
 local MAX_SWEEPS = 100
+local JACOBI_THRESHOLD = 8
+local BDSQR_MAX_ITER_FACTOR = 40
+local EPS_MACHINE = 2.220446049250313e-16
 
 local svd = {}
+
+local function hypot2(a: number, b: number): number
+	local aa = math.abs(a)
+	local bb = math.abs(b)
+	if aa > bb then
+		local r = bb / aa
+		return aa * math.sqrt(1 + r * r)
+	elseif bb > 0 then
+		local r = aa / bb
+		return bb * math.sqrt(1 + r * r)
+	end
+	return 0
+end
+
+local function givens(f: number, g: number): (number, number, number)
+	if g == 0 then
+		return 1, 0, f
+	elseif f == 0 then
+		if g >= 0 then
+			return 0, 1, g
+		else
+			return 0, -1, -g
+		end
+	else
+		local r = hypot2(f, g)
+		return f / r, g / r, r
+	end
+end
+
+-- Rotate two contiguous rows of a row-major buffer:
+-- rowA' = c * rowA + s * rowB
+-- rowB' = -s * rowA + c * rowB
+local function rotateRows(buf: buffer, rowABase: number, rowBBase: number, lenBytes: number, len4Bytes: number, c: number, s: number): ()
+	local offA = rowABase
+	local offB = rowBBase
+	local end4 = rowABase + len4Bytes
+	local endAll = rowABase + lenBytes
+	while offA < end4 do
+		local a0 = buffer.readf64(buf, offA); local b0 = buffer.readf64(buf, offB)
+		local a1 = buffer.readf64(buf, offA + 8); local b1 = buffer.readf64(buf, offB + 8)
+		local a2 = buffer.readf64(buf, offA + 16); local b2 = buffer.readf64(buf, offB + 16)
+		local a3 = buffer.readf64(buf, offA + 24); local b3 = buffer.readf64(buf, offB + 24)
+		buffer.writef64(buf, offA, c * a0 + s * b0)
+		buffer.writef64(buf, offB, -s * a0 + c * b0)
+		buffer.writef64(buf, offA + 8, c * a1 + s * b1)
+		buffer.writef64(buf, offB + 8, -s * a1 + c * b1)
+		buffer.writef64(buf, offA + 16, c * a2 + s * b2)
+		buffer.writef64(buf, offB + 16, -s * a2 + c * b2)
+		buffer.writef64(buf, offA + 24, c * a3 + s * b3)
+		buffer.writef64(buf, offB + 24, -s * a3 + c * b3)
+		offA += 32
+		offB += 32
+	end
+	while offA < endAll do
+		local a0 = buffer.readf64(buf, offA)
+		local b0 = buffer.readf64(buf, offB)
+		buffer.writef64(buf, offA, c * a0 + s * b0)
+		buffer.writef64(buf, offB, -s * a0 + c * b0)
+		offA += ELEM_BYTES
+		offB += ELEM_BYTES
+	end
+end
 
 -- Compute Euclidean norm of contiguous row in utBuf (n x m)
 local function rowNorm(buf: buffer, m: number, rowByte: number): number
@@ -336,14 +402,761 @@ local function svdTall(a: MatrixView): (buffer, { number }, buffer)
 	return uBuf, sVals, vBuf
 end
 
--- Reduced SVD for any m x n matrix: A = U * diag(S) * V^T
--- Returns (uBuf [m x k], S [k], vBuf [n x k], k = min(m, n))
-function svd.decompose(a: MatrixView): (buffer, { number }, buffer, number)
+-- Householder bidiagonalization (m >= n, row-major, 4-way unrolled)
+-- Reduces A (in workBuf, m x n) to upper bidiagonal (dBuf[0..n-1], eBuf[0..n-2]),
+-- storing left reflectors below diagonal and right reflectors above superdiagonal.
+local function bidiagonalize(
+	workBuf: buffer,
+	dBuf: buffer,
+	eBuf: buffer,
+	tauUBuf: buffer,
+	tauVBuf: buffer,
+	m: number,
+	n: number
+): ()
+	local nBytes = n * ELEM_BYTES
+	local vTmp = scratch.slot(21, m * ELEM_BYTES)
+	local wTmp = scratch.slot(22, nBytes)
+
+	for k = 0, n - 1 do
+		-- 1. Left Householder on column k, rows k..m-1
+		local lenU = m - k
+		local maxAbs = 0
+		local colOff = k * nBytes + k * ELEM_BYTES
+		for _ = 0, lenU - 1 do
+			local av = math.abs(buffer.readf64(workBuf, colOff))
+			if av > maxAbs then
+				maxAbs = av
+			end
+			colOff += nBytes
+		end
+
+		local tauU = 0
+		if maxAbs > 0 then
+			local invMax = 1 / maxAbs
+			local sumSq = 0
+			colOff = k * nBytes + k * ELEM_BYTES
+			for _ = 0, lenU - 1 do
+				local sc = buffer.readf64(workBuf, colOff) * invMax
+				sumSq += sc * sc
+				colOff += nBytes
+			end
+			local normX = maxAbs * math.sqrt(sumSq)
+			local kkOff = k * nBytes + k * ELEM_BYTES
+			local x0 = buffer.readf64(workBuf, kkOff)
+			local alpha = if x0 >= 0 then -normX else normX
+			local v0 = x0 - alpha
+
+			buffer.writef64(dBuf, k * ELEM_BYTES, alpha)
+			if math.abs(v0) > 0 then
+				local invV0 = 1 / v0
+				buffer.writef64(vTmp, 0, 1)
+				local tailNormSq = 0
+				colOff = kkOff + nBytes
+				local vOff = ELEM_BYTES
+				for _ = 1, lenU - 1 do
+					local vi = buffer.readf64(workBuf, colOff) * invV0
+					buffer.writef64(workBuf, colOff, vi)
+					buffer.writef64(vTmp, vOff, vi)
+					tailNormSq += vi * vi
+					colOff += nBytes
+					vOff += ELEM_BYTES
+				end
+				tauU = 2 / (1 + tailNormSq)
+
+				local remCols = n - k - 1
+				if remCols > 0 then
+					local remBytes = remCols * ELEM_BYTES
+					local rem4Bytes = (remCols - (remCols % 4)) * ELEM_BYTES
+					buffer.fill(wTmp, 0, 0, remBytes)
+
+					local kNextByte = (k + 1) * ELEM_BYTES
+					local rowStart = k * nBytes + kNextByte
+					for r = 0, lenU - 1 do
+						local vr = buffer.readf64(vTmp, r * ELEM_BYTES)
+						if vr ~= 0 then
+							local aOff = rowStart
+							local wOff = 0
+							while wOff < rem4Bytes do
+								buffer.writef64(wTmp, wOff, buffer.readf64(wTmp, wOff) + vr * buffer.readf64(workBuf, aOff))
+								buffer.writef64(wTmp, wOff + 8, buffer.readf64(wTmp, wOff + 8) + vr * buffer.readf64(workBuf, aOff + 8))
+								buffer.writef64(wTmp, wOff + 16, buffer.readf64(wTmp, wOff + 16) + vr * buffer.readf64(workBuf, aOff + 16))
+								buffer.writef64(wTmp, wOff + 24, buffer.readf64(wTmp, wOff + 24) + vr * buffer.readf64(workBuf, aOff + 24))
+								wOff += 32
+								aOff += 32
+							end
+							while wOff < remBytes do
+								buffer.writef64(wTmp, wOff, buffer.readf64(wTmp, wOff) + vr * buffer.readf64(workBuf, aOff))
+								wOff += ELEM_BYTES
+								aOff += ELEM_BYTES
+							end
+						end
+						rowStart += nBytes
+					end
+
+					rowStart = k * nBytes + kNextByte
+					for r = 0, lenU - 1 do
+						local scale = tauU * buffer.readf64(vTmp, r * ELEM_BYTES)
+						if scale ~= 0 then
+							local aOff = rowStart
+							local wOff = 0
+							while wOff < rem4Bytes do
+								buffer.writef64(workBuf, aOff, buffer.readf64(workBuf, aOff) - scale * buffer.readf64(wTmp, wOff))
+								buffer.writef64(workBuf, aOff + 8, buffer.readf64(workBuf, aOff + 8) - scale * buffer.readf64(wTmp, wOff + 8))
+								buffer.writef64(workBuf, aOff + 16, buffer.readf64(workBuf, aOff + 16) - scale * buffer.readf64(wTmp, wOff + 16))
+								buffer.writef64(workBuf, aOff + 24, buffer.readf64(workBuf, aOff + 24) - scale * buffer.readf64(wTmp, wOff + 24))
+								wOff += 32
+								aOff += 32
+							end
+							while wOff < remBytes do
+								buffer.writef64(workBuf, aOff, buffer.readf64(workBuf, aOff) - scale * buffer.readf64(wTmp, wOff))
+								wOff += ELEM_BYTES
+								aOff += ELEM_BYTES
+							end
+						end
+						rowStart += nBytes
+					end
+				end
+			end
+		else
+			buffer.writef64(dBuf, k * ELEM_BYTES, 0)
+		end
+		buffer.writef64(tauUBuf, k * ELEM_BYTES, tauU)
+
+		-- 2. Right Householder on row k, cols k+1..n-1
+		if k <= n - 3 then
+			local lenV = n - k - 1
+			local rowBase = k * nBytes + (k + 1) * ELEM_BYTES
+			local rowEnd = rowBase + lenV * ELEM_BYTES
+			local maxV = 0
+			local off = rowBase
+			while off < rowEnd do
+				local av = math.abs(buffer.readf64(workBuf, off))
+				if av > maxV then
+					maxV = av
+				end
+				off += ELEM_BYTES
+			end
+
+			local tauV = 0
+			if maxV > 0 then
+				local invMax = 1 / maxV
+				local sumSq = 0
+				off = rowBase
+				while off < rowEnd do
+					local sc = buffer.readf64(workBuf, off) * invMax
+					sumSq += sc * sc
+					off += ELEM_BYTES
+				end
+				local normX = maxV * math.sqrt(sumSq)
+				local x0 = buffer.readf64(workBuf, rowBase)
+				local alpha = if x0 >= 0 then -normX else normX
+				local v0 = x0 - alpha
+
+				buffer.writef64(eBuf, k * ELEM_BYTES, alpha)
+				if math.abs(v0) > 0 then
+					local invV0 = 1 / v0
+					buffer.writef64(workBuf, rowBase, 1)
+					local tailNormSq = 0
+					off = rowBase + ELEM_BYTES
+					while off < rowEnd do
+						local vi = buffer.readf64(workBuf, off) * invV0
+						buffer.writef64(workBuf, off, vi)
+						tailNormSq += vi * vi
+						off += ELEM_BYTES
+					end
+					tauV = 2 / (1 + tailNormSq)
+
+					local lenV4 = lenV - (lenV % 4)
+					local colStartByte = (k + 1) * ELEM_BYTES
+					for r = k + 1, m - 1 do
+						local rStart = r * nBytes + colStartByte
+						local aOff = rStart
+						local vOff = rowBase
+						local d0, d1, d2, d3 = 0, 0, 0, 0
+						local c = 0
+						while c < lenV4 do
+							d0 += buffer.readf64(workBuf, aOff) * buffer.readf64(workBuf, vOff)
+							d1 += buffer.readf64(workBuf, aOff + 8) * buffer.readf64(workBuf, vOff + 8)
+							d2 += buffer.readf64(workBuf, aOff + 16) * buffer.readf64(workBuf, vOff + 16)
+							d3 += buffer.readf64(workBuf, aOff + 24) * buffer.readf64(workBuf, vOff + 24)
+							aOff += 32
+							vOff += 32
+							c += 4
+						end
+						local dot = (d0 + d1) + (d2 + d3)
+						while c < lenV do
+							dot += buffer.readf64(workBuf, aOff) * buffer.readf64(workBuf, vOff)
+							aOff += ELEM_BYTES
+							vOff += ELEM_BYTES
+							c += 1
+						end
+
+						local scale = tauV * dot
+						if scale ~= 0 then
+							aOff = rStart
+							vOff = rowBase
+							c = 0
+							while c < lenV4 do
+								buffer.writef64(workBuf, aOff, buffer.readf64(workBuf, aOff) - scale * buffer.readf64(workBuf, vOff))
+								buffer.writef64(workBuf, aOff + 8, buffer.readf64(workBuf, aOff + 8) - scale * buffer.readf64(workBuf, vOff + 8))
+								buffer.writef64(workBuf, aOff + 16, buffer.readf64(workBuf, aOff + 16) - scale * buffer.readf64(workBuf, vOff + 16))
+								buffer.writef64(workBuf, aOff + 24, buffer.readf64(workBuf, aOff + 24) - scale * buffer.readf64(workBuf, vOff + 24))
+								aOff += 32
+								vOff += 32
+								c += 4
+							end
+							while c < lenV do
+								buffer.writef64(workBuf, aOff, buffer.readf64(workBuf, aOff) - scale * buffer.readf64(workBuf, vOff))
+								aOff += ELEM_BYTES
+								vOff += ELEM_BYTES
+								c += 1
+							end
+						end
+					end
+				end
+			else
+				buffer.writef64(eBuf, k * ELEM_BYTES, 0)
+			end
+			buffer.writef64(tauVBuf, k * ELEM_BYTES, tauV)
+		elseif k == n - 2 then
+			buffer.writef64(eBuf, k * ELEM_BYTES, buffer.readf64(workBuf, k * nBytes + (k + 1) * ELEM_BYTES))
+			buffer.writef64(tauVBuf, k * ELEM_BYTES, 0)
+		else
+			buffer.writef64(eBuf, k * ELEM_BYTES, 0)
+			buffer.writef64(tauVBuf, k * ELEM_BYTES, 0)
+		end
+	end
+end
+
+-- Accumulate U^T (n x m) and V^T (n x n) from bidiagonal Householder reflectors (row-contiguous 4-way unrolled)
+local function formBidiagUV(
+	workBuf: buffer,
+	tauUBuf: buffer,
+	tauVBuf: buffer,
+	utBuf: buffer,
+	vtBuf: buffer,
+	m: number,
+	n: number
+): ()
+	local mBytes = m * ELEM_BYTES
+	local nBytes = n * ELEM_BYTES
+	local vTmp = scratch.slot(21, mBytes)
+
+	-- Initialize U^T = I_{n x m}
+	buffer.fill(utBuf, 0, 0, n * mBytes)
+	local uDiagStep = mBytes + ELEM_BYTES
+	local dOff = 0
+	for _ = 0, n - 1 do
+		buffer.writef64(utBuf, dOff, 1)
+		dOff += uDiagStep
+	end
+
+	for k = n - 1, 0, -1 do
+		local tauU = buffer.readf64(tauUBuf, k * ELEM_BYTES)
+		if tauU ~= 0 then
+			local lenU = m - k
+			local lenU4 = lenU - (lenU % 4)
+			buffer.writef64(vTmp, 0, 1)
+			local colOff = (k + 1) * nBytes + k * ELEM_BYTES
+			local vOff = ELEM_BYTES
+			for _ = 1, lenU - 1 do
+				buffer.writef64(vTmp, vOff, buffer.readf64(workBuf, colOff))
+				colOff += nBytes
+				vOff += ELEM_BYTES
+			end
+
+			local kColByte = k * ELEM_BYTES
+			for r = k, n - 1 do
+				local rowStart = r * mBytes + kColByte
+				local uOff = rowStart
+				vOff = 0
+				local d0, d1, d2, d3 = 0, 0, 0, 0
+				local c = 0
+				while c < lenU4 do
+					d0 += buffer.readf64(utBuf, uOff) * buffer.readf64(vTmp, vOff)
+					d1 += buffer.readf64(utBuf, uOff + 8) * buffer.readf64(vTmp, vOff + 8)
+					d2 += buffer.readf64(utBuf, uOff + 16) * buffer.readf64(vTmp, vOff + 16)
+					d3 += buffer.readf64(utBuf, uOff + 24) * buffer.readf64(vTmp, vOff + 24)
+					uOff += 32
+					vOff += 32
+					c += 4
+				end
+				local dot = (d0 + d1) + (d2 + d3)
+				while c < lenU do
+					dot += buffer.readf64(utBuf, uOff) * buffer.readf64(vTmp, vOff)
+					uOff += ELEM_BYTES
+					vOff += ELEM_BYTES
+					c += 1
+				end
+
+				local scale = tauU * dot
+				if scale ~= 0 then
+					uOff = rowStart
+					vOff = 0
+					c = 0
+					while c < lenU4 do
+						buffer.writef64(utBuf, uOff, buffer.readf64(utBuf, uOff) - scale * buffer.readf64(vTmp, vOff))
+						buffer.writef64(utBuf, uOff + 8, buffer.readf64(utBuf, uOff + 8) - scale * buffer.readf64(vTmp, vOff + 8))
+						buffer.writef64(utBuf, uOff + 16, buffer.readf64(utBuf, uOff + 16) - scale * buffer.readf64(vTmp, vOff + 16))
+						buffer.writef64(utBuf, uOff + 24, buffer.readf64(utBuf, uOff + 24) - scale * buffer.readf64(vTmp, vOff + 24))
+						uOff += 32
+						vOff += 32
+						c += 4
+					end
+					while c < lenU do
+						buffer.writef64(utBuf, uOff, buffer.readf64(utBuf, uOff) - scale * buffer.readf64(vTmp, vOff))
+						uOff += ELEM_BYTES
+						vOff += ELEM_BYTES
+						c += 1
+					end
+				end
+			end
+		end
+	end
+
+	-- Initialize V^T = I_{n x n}
+	buffer.fill(vtBuf, 0, 0, n * nBytes)
+	local vDiagStep = nBytes + ELEM_BYTES
+	dOff = 0
+	for _ = 0, n - 1 do
+		buffer.writef64(vtBuf, dOff, 1)
+		dOff += vDiagStep
+	end
+
+	for k = n - 3, 0, -1 do
+		local tauV = buffer.readf64(tauVBuf, k * ELEM_BYTES)
+		if tauV ~= 0 then
+			local lenV = n - k - 1
+			local lenV4 = lenV - (lenV % 4)
+			local vBase = k * nBytes + (k + 1) * ELEM_BYTES
+			local colStartByte = (k + 1) * ELEM_BYTES
+
+			for r = k + 1, n - 1 do
+				local rowStart = r * nBytes + colStartByte
+				local vtOff = rowStart
+				local vOff = vBase
+				local d0, d1, d2, d3 = 0, 0, 0, 0
+				local c = 0
+				while c < lenV4 do
+					d0 += buffer.readf64(vtBuf, vtOff) * buffer.readf64(workBuf, vOff)
+					d1 += buffer.readf64(vtBuf, vtOff + 8) * buffer.readf64(workBuf, vOff + 8)
+					d2 += buffer.readf64(vtBuf, vtOff + 16) * buffer.readf64(workBuf, vOff + 16)
+					d3 += buffer.readf64(vtBuf, vtOff + 24) * buffer.readf64(workBuf, vOff + 24)
+					vtOff += 32
+					vOff += 32
+					c += 4
+				end
+				local dot = (d0 + d1) + (d2 + d3)
+				while c < lenV do
+					dot += buffer.readf64(vtBuf, vtOff) * buffer.readf64(workBuf, vOff)
+					vtOff += ELEM_BYTES
+					vOff += ELEM_BYTES
+					c += 1
+				end
+
+				local scale = tauV * dot
+				if scale ~= 0 then
+					vtOff = rowStart
+					vOff = vBase
+					c = 0
+					while c < lenV4 do
+						buffer.writef64(vtBuf, vtOff, buffer.readf64(vtBuf, vtOff) - scale * buffer.readf64(workBuf, vOff))
+						buffer.writef64(vtBuf, vtOff + 8, buffer.readf64(vtBuf, vtOff + 8) - scale * buffer.readf64(workBuf, vOff + 8))
+						buffer.writef64(vtBuf, vtOff + 16, buffer.readf64(vtBuf, vtOff + 16) - scale * buffer.readf64(workBuf, vOff + 16))
+						buffer.writef64(vtBuf, vtOff + 24, buffer.readf64(vtBuf, vtOff + 24) - scale * buffer.readf64(workBuf, vOff + 24))
+						vtOff += 32
+						vOff += 32
+						c += 4
+					end
+					while c < lenV do
+						buffer.writef64(vtBuf, vtOff, buffer.readf64(vtBuf, vtOff) - scale * buffer.readf64(workBuf, vOff))
+						vtOff += ELEM_BYTES
+						vOff += ELEM_BYTES
+						c += 1
+					end
+				end
+			end
+		end
+	end
+end
+
+-- Golub-Kahan / Demmel-Kahan Implicit Bidiagonal QR (LAPACK BDSQR)
+-- Diagonalizes upper bidiagonal (dBuf[0..n-1], eBuf[0..n-2]).
+-- When computeUV is true, updates rows of utBuf (n x m) and vtBuf (n x n).
+local function bdsqr(
+	dBuf: buffer,
+	eBuf: buffer,
+	utBuf: buffer?,
+	vtBuf: buffer?,
+	m: number,
+	n: number,
+	computeUV: boolean
+): ()
+	local mBytes = m * ELEM_BYTES
+	local m4Bytes = (m - (m % 4)) * ELEM_BYTES
+	local nBytes = n * ELEM_BYTES
+	local n4Bytes = (n - (n % 4)) * ELEM_BYTES
+
+	local anorm = 0
+	for i = 0, n - 1 do
+		local ad = math.abs(buffer.readf64(dBuf, i * ELEM_BYTES))
+		if ad > anorm then
+			anorm = ad
+		end
+		if i < n - 1 then
+			local ae = math.abs(buffer.readf64(eBuf, i * ELEM_BYTES))
+			if ae > anorm then
+				anorm = ae
+			end
+		end
+	end
+	if anorm == 0 then
+		return
+	end
+
+	local zeroTol = EPS_MACHINE * anorm
+	local maxIter = BDSQR_MAX_ITER_FACTOR * n
+	local totalIter = 0
+	local q = n - 1
+
+	while q > 0 do
+		-- Deflate trailing converged superdiagonals
+		local deflated = false
+		while q > 0 do
+			local eq1 = math.abs(buffer.readf64(eBuf, (q - 1) * ELEM_BYTES))
+			local dSum = math.abs(buffer.readf64(dBuf, (q - 1) * ELEM_BYTES)) + math.abs(buffer.readf64(dBuf, q * ELEM_BYTES))
+			if eq1 <= EPS_MACHINE * dSum or eq1 <= zeroTol then
+				buffer.writef64(eBuf, (q - 1) * ELEM_BYTES, 0)
+				q -= 1
+				deflated = true
+			else
+				break
+			end
+		end
+		if q <= 0 then
+			break
+		end
+		if deflated then
+			continue
+		end
+
+		-- Find start p of active unreduced block [p..q]
+		local p = q
+		while p > 0 do
+			local ep1 = math.abs(buffer.readf64(eBuf, (p - 1) * ELEM_BYTES))
+			local dSum = math.abs(buffer.readf64(dBuf, (p - 1) * ELEM_BYTES)) + math.abs(buffer.readf64(dBuf, p * ELEM_BYTES))
+			if ep1 <= EPS_MACHINE * dSum or ep1 <= zeroTol then
+				buffer.writef64(eBuf, (p - 1) * ELEM_BYTES, 0)
+				break
+			end
+			p -= 1
+		end
+
+		-- Check for zero diagonal in [p..q-1] and chase e[k] out to the right
+		local zeroDiag = false
+		for k = p, q - 1 do
+			if math.abs(buffer.readf64(dBuf, k * ELEM_BYTES)) <= zeroTol then
+				buffer.writef64(dBuf, k * ELEM_BYTES, 0)
+				local f = buffer.readf64(eBuf, k * ELEM_BYTES)
+				buffer.writef64(eBuf, k * ELEM_BYTES, 0)
+				for j = k + 1, q do
+					local g = buffer.readf64(dBuf, j * ELEM_BYTES)
+					local c, s, r = givens(g, f)
+					buffer.writef64(dBuf, j * ELEM_BYTES, r)
+					if j < q then
+						local ej = buffer.readf64(eBuf, j * ELEM_BYTES)
+						f = -s * ej
+						buffer.writef64(eBuf, j * ELEM_BYTES, c * ej)
+					end
+					if computeUV and utBuf ~= nil then
+						rotateRows(utBuf, j * mBytes, k * mBytes, mBytes, m4Bytes, c, s)
+					end
+				end
+				zeroDiag = true
+				break
+			end
+		end
+		if zeroDiag then
+			continue
+		end
+
+		totalIter += 1
+		if totalIter > maxIter then
+			error("SVD failed: bidiagonal QR did not converge")
+		end
+
+		-- Wilkinson shift from trailing 2x2 of B^T * B (scaled to avoid overflow)
+		local dq1 = buffer.readf64(dBuf, (q - 1) * ELEM_BYTES)
+		local dq = buffer.readf64(dBuf, q * ELEM_BYTES)
+		local eq1 = buffer.readf64(eBuf, (q - 1) * ELEM_BYTES)
+		local eq2 = if q - 2 >= p then buffer.readf64(eBuf, (q - 2) * ELEM_BYTES) else 0
+		local sc = math.max(math.abs(dq1), math.abs(dq), math.abs(eq1), math.abs(eq2))
+		local invSc = if sc > 0 then 1 / sc else 1
+		local sdq1 = dq1 * invSc
+		local sdq = dq * invSc
+		local seq1 = eq1 * invSc
+		local seq2 = eq2 * invSc
+
+		local a11 = sdq1 * sdq1 + seq2 * seq2
+		local a22 = sdq * sdq + seq1 * seq1
+		local a12 = sdq1 * seq1
+		local delta = 0.5 * (a11 - a22)
+		local signDelta = if delta >= 0 then 1 else -1
+		local mu = a22 - (a12 * a12) / (delta + signDelta * hypot2(delta, a12))
+
+		local dp = buffer.readf64(dBuf, p * ELEM_BYTES) * invSc
+		local ep = buffer.readf64(eBuf, p * ELEM_BYTES) * invSc
+		local f: number
+		local g: number
+		if mu <= 0 then
+			-- Demmel-Kahan zero-shift step for high relative accuracy on tiny singular values
+			f = dp
+			g = ep
+		else
+			f = dp * dp - mu
+			g = dp * ep
+		end
+
+		-- Implicit QR bulge chase across [p..q-1]
+		for k = p, q - 1 do
+			local cr, sr, rr = givens(f, g)
+			if k > p then
+				buffer.writef64(eBuf, (k - 1) * ELEM_BYTES, rr)
+			end
+			local dk = buffer.readf64(dBuf, k * ELEM_BYTES)
+			local ek = buffer.readf64(eBuf, k * ELEM_BYTES)
+			local dk1 = buffer.readf64(dBuf, (k + 1) * ELEM_BYTES)
+
+			f = cr * dk + sr * ek
+			ek = -sr * dk + cr * ek
+			g = sr * dk1
+			dk1 = cr * dk1
+
+			if computeUV and vtBuf ~= nil then
+				rotateRows(vtBuf, k * nBytes, (k + 1) * nBytes, nBytes, n4Bytes, cr, sr)
+			end
+
+			local cl, sl, rl = givens(f, g)
+			buffer.writef64(dBuf, k * ELEM_BYTES, rl)
+			f = cl * ek + sl * dk1
+			dk1 = -sl * ek + cl * dk1
+			buffer.writef64(dBuf, (k + 1) * ELEM_BYTES, dk1)
+
+			if k < q - 1 then
+				local ek1 = buffer.readf64(eBuf, (k + 1) * ELEM_BYTES)
+				g = sl * ek1
+				buffer.writef64(eBuf, (k + 1) * ELEM_BYTES, cl * ek1)
+			else
+				buffer.writef64(eBuf, k * ELEM_BYTES, f)
+			end
+
+			if computeUV and utBuf ~= nil then
+				rotateRows(utBuf, k * mBytes, (k + 1) * mBytes, mBytes, m4Bytes, cl, sl)
+			end
+		end
+	end
+
+	-- Make all singular values non-negative
+	for i = 0, n - 1 do
+		local di = buffer.readf64(dBuf, i * ELEM_BYTES)
+		if di < 0 then
+			buffer.writef64(dBuf, i * ELEM_BYTES, -di)
+			if computeUV and vtBuf ~= nil then
+				local off = i * nBytes
+				local endOff = off + nBytes
+				while off < endOff do
+					buffer.writef64(vtBuf, off, -buffer.readf64(vtBuf, off))
+					off += ELEM_BYTES
+				end
+			end
+		end
+	end
+end
+
+local function copyMatrixChecked(a: MatrixView, dstBuf: buffer): ()
+	local m = a.rows
+	local n = a.cols
+	local aBuf = a.buf
+	local aBaseBytes = a.offset * ELEM_BYTES
+	local aRowStep = a.rowStride * ELEM_BYTES
+	local aColStep = a.colStride * ELEM_BYTES
+	local dstOff = 0
+
+	for r = 0, m - 1 do
+		local srcOff = aBaseBytes + r * aRowStep
+		for _ = 0, n - 1 do
+			local val = buffer.readf64(aBuf, srcOff)
+			if val ~= val then
+				error("SVD failed: input matrix contains NaN")
+			end
+			buffer.writef64(dstBuf, dstOff, val)
+			srcOff += aColStep
+			dstOff += ELEM_BYTES
+		end
+	end
+end
+
+local function svdTallBidiag(a: MatrixView): (buffer, { number }, buffer)
+	local m = a.rows
+	local n = a.cols
+	local mBytes = m * ELEM_BYTES
+	local nBytes = n * ELEM_BYTES
+
+	local workBuf = scratch.acquire(m * nBytes)
+	local okCopy, errCopy = pcall(copyMatrixChecked, a, workBuf)
+	if not okCopy then
+		scratch.release(workBuf)
+		error(errCopy)
+	end
+
+	local dBuf = scratch.slot(23, nBytes)
+	local eBuf = scratch.slot(24, nBytes)
+	local tauUBuf = scratch.slot(25, nBytes)
+	local tauVBuf = scratch.slot(26, nBytes)
+
+	bidiagonalize(workBuf, dBuf, eBuf, tauUBuf, tauVBuf, m, n)
+
+	local utBuf = scratch.acquire(n * mBytes)
+	local vtBuf = scratch.acquire(n * nBytes)
+	formBidiagUV(workBuf, tauUBuf, tauVBuf, utBuf, vtBuf, m, n)
+	scratch.release(workBuf)
+
+	bdsqr(dBuf, eBuf, utBuf, vtBuf, m, n, true)
+
+	local sVals: { number } = table.create(n, 0)
+	local order: { number } = table.create(n, 0)
+	for i = 0, n - 1 do
+		sVals[i + 1] = buffer.readf64(dBuf, i * ELEM_BYTES)
+		order[i + 1] = i
+	end
+
+	for i = 1, n - 1 do
+		local maxIdx = i
+		local maxVal = sVals[i]
+		for j = i + 1, n do
+			if sVals[j] > maxVal then
+				maxVal = sVals[j]
+				maxIdx = j
+			end
+		end
+		if maxIdx ~= i then
+			sVals[i], sVals[maxIdx] = sVals[maxIdx], sVals[i]
+			order[i], order[maxIdx] = order[maxIdx], order[i]
+		end
+	end
+
+	local sMax = sVals[1]
+	local zeroTol = math.max(ZERO_SIGMA_EPS, sMax * ZERO_SIGMA_EPS)
+	for i = 1, n do
+		if sVals[i] <= zeroTol then
+			sVals[i] = 0
+		end
+	end
+
+	local uBuf = buffer.create(m * nBytes)
+	for c = 0, n - 1 do
+		local srcOff = order[c + 1] * mBytes
+		local dstOff = c * ELEM_BYTES
+		for _ = 0, m - 1 do
+			buffer.writef64(uBuf, dstOff, buffer.readf64(utBuf, srcOff))
+			srcOff += ELEM_BYTES
+			dstOff += nBytes
+		end
+	end
+
+	local vBuf = buffer.create(n * nBytes)
+	for c = 0, n - 1 do
+		local srcOff = order[c + 1] * nBytes
+		local dstOff = c * ELEM_BYTES
+		for _ = 0, n - 1 do
+			buffer.writef64(vBuf, dstOff, buffer.readf64(vtBuf, srcOff))
+			srcOff += ELEM_BYTES
+			dstOff += nBytes
+		end
+	end
+
+	scratch.release(utBuf)
+	scratch.release(vtBuf)
+	return uBuf, sVals, vBuf
+end
+
+local function singularValuesTall(a: MatrixView): { number }
+	local m = a.rows
+	local n = a.cols
+	local nBytes = n * ELEM_BYTES
+
+	if n == 1 then
+		local aBuf = a.buf
+		local aBase = a.offset * ELEM_BYTES
+		local aRowStep = a.rowStride * ELEM_BYTES
+		local maxAbs = 0
+		local off = aBase
+		for _ = 0, m - 1 do
+			local val = buffer.readf64(aBuf, off)
+			if val ~= val then
+				error("SVD failed: input matrix contains NaN")
+			end
+			local av = math.abs(val)
+			if av > maxAbs then
+				maxAbs = av
+			end
+			off += aRowStep
+		end
+		if maxAbs == 0 then
+			return { 0 }
+		end
+		local invMax = 1 / maxAbs
+		local sumSq = 0
+		off = aBase
+		for _ = 0, m - 1 do
+			local sc = buffer.readf64(aBuf, off) * invMax
+			sumSq += sc * sc
+			off += aRowStep
+		end
+		return { maxAbs * math.sqrt(sumSq) }
+	end
+
+	local workBuf = scratch.acquire(m * nBytes)
+	local okCopy, errCopy = pcall(copyMatrixChecked, a, workBuf)
+	if not okCopy then
+		scratch.release(workBuf)
+		error(errCopy)
+	end
+
+	local dBuf = scratch.slot(23, nBytes)
+	local eBuf = scratch.slot(24, nBytes)
+	local tauUBuf = scratch.slot(25, nBytes)
+	local tauVBuf = scratch.slot(26, nBytes)
+
+	bidiagonalize(workBuf, dBuf, eBuf, tauUBuf, tauVBuf, m, n)
+	scratch.release(workBuf)
+
+	bdsqr(dBuf, eBuf, nil, nil, m, n, false)
+
+	local sVals: { number } = table.create(n, 0)
+	for i = 0, n - 1 do
+		sVals[i + 1] = buffer.readf64(dBuf, i * ELEM_BYTES)
+	end
+	table.sort(sVals, function(x: number, y: number): boolean
+		return x > y
+	end)
+
+	local sMax = sVals[1]
+	local zeroTol = math.max(ZERO_SIGMA_EPS, sMax * ZERO_SIGMA_EPS)
+	for i = 1, n do
+		if sVals[i] <= zeroTol then
+			sVals[i] = 0
+		end
+	end
+	return sVals
+end
+
+-- Singular values only (skips U and V accumulation for rank / cond)
+function svd.singularValues(a: MatrixView): { number }
 	if a.rows >= a.cols then
-		local uBuf, sVals, vBuf = svdTall(a)
-		return uBuf, sVals, vBuf, a.cols
+		return singularValuesTall(a)
 	else
-		-- Decompose A^T (n x m) = U' * S * (V')^T => A = V' * S * (U')^T
 		local aT: MatrixView = {
 			buf = a.buf,
 			rows = a.cols,
@@ -352,8 +1165,39 @@ function svd.decompose(a: MatrixView): (buffer, { number }, buffer, number)
 			rowStride = a.colStride,
 			colStride = a.rowStride,
 		}
-		local uPrimeBuf, sVals, vPrimeBuf = svdTall(aT)
-		return vPrimeBuf, sVals, uPrimeBuf, a.rows
+		return singularValuesTall(aT)
+	end
+end
+
+-- Reduced SVD for any m x n matrix: A = U * diag(S) * V^T
+-- Returns (uBuf [m x k], S [k], vBuf [n x k], k = min(m, n))
+function svd.decompose(a: MatrixView): (buffer, { number }, buffer, number)
+	if a.rows >= a.cols then
+		local k = a.cols
+		if k <= JACOBI_THRESHOLD then
+			local uBuf, sVals, vBuf = svdTall(a)
+			return uBuf, sVals, vBuf, k
+		else
+			local uBuf, sVals, vBuf = svdTallBidiag(a)
+			return uBuf, sVals, vBuf, k
+		end
+	else
+		local k = a.rows
+		local aT: MatrixView = {
+			buf = a.buf,
+			rows = a.cols,
+			cols = a.rows,
+			offset = a.offset,
+			rowStride = a.colStride,
+			colStride = a.rowStride,
+		}
+		if k <= JACOBI_THRESHOLD then
+			local uPrimeBuf, sVals, vPrimeBuf = svdTall(aT)
+			return vPrimeBuf, sVals, uPrimeBuf, k
+		else
+			local uPrimeBuf, sVals, vPrimeBuf = svdTallBidiag(aT)
+			return vPrimeBuf, sVals, uPrimeBuf, k
+		end
 	end
 end
 

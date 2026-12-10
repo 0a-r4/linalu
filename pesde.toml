@@ -1,6 +1,6 @@
 name = "0a_r4/linalu"
-version = "0.1.0"
-description = "High-performance, zero-dependency general-purpose linear algebra library for Luau built on f64 buffers"
+version = "0.1.1-pre.1"
+description = "A performance-oriented linear algebra library for Luau."
 repository = "https://github.com/0a-r4/linalu"
 license = "MIT"
 includes = [

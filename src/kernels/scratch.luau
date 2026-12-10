@@ -1,10 +1,12 @@
 --!strict
 --!native
+--!optimize 2
 
 local MIN_BUCKET_BYTES = 64
 local MAX_PER_BUCKET = 16
 
 local buckets: { [number]: { buffer } } = {}
+local slots: { [number]: buffer } = setmetatable({}, { __mode = "v" }) :: any
 
 local function nextBucketSize(minBytes: number): number
 	local cap = MIN_BUCKET_BYTES
@@ -15,6 +17,17 @@ local function nextBucketSize(minBytes: number): number
 end
 
 local scratch = {}
+
+function scratch.slot(id: number, minBytes: number): buffer
+	local buf = slots[id]
+	if buf ~= nil and buffer.len(buf) >= minBytes then
+		return buf
+	end
+	local size = if minBytes > MIN_BUCKET_BYTES then minBytes else MIN_BUCKET_BYTES
+	local newBuf = buffer.create(size)
+	slots[id] = newBuf
+	return newBuf
+end
 
 function scratch.acquire(minBytes: number): buffer
 	if not (minBytes >= 0 and minBytes == math.floor(minBytes) and minBytes < math.huge) then
@@ -56,6 +69,7 @@ end
 
 function scratch.clear(): ()
 	table.clear(buckets)
+	table.clear(slots)
 end
 
 return scratch

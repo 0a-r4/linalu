@@ -1,5 +1,6 @@
 --!strict
 --!native
+--!optimize 2
 
 local blas = require("./blas")
 local scratch = require("./scratch")
@@ -22,7 +23,7 @@ local function isContiguousView(v: MatrixView): boolean
 	return (v.cols <= 1 or v.colStride == 1) and (v.rows <= 1 or v.rowStride == v.cols)
 end
 
-local function factorizeInternal(a: MatrixView, allowSingular: boolean): PackedLU?
+local function factorizeInternal(a: MatrixView, allowSingular: boolean, ownedBuf: boolean): PackedLU?
 	local n = a.rows
 	if n ~= a.cols then
 		error(string.format("LU factorization requires a square matrix, got (%dx%d)", a.rows, a.cols))
@@ -32,20 +33,12 @@ local function factorizeInternal(a: MatrixView, allowSingular: boolean): PackedL
 	local totalBytes = n * nBytes
 
 	-- Clone into a contiguous row-major working buffer (preserves original matrix)
-	local workBuf = scratch.acquire(totalBytes)
+	local workBuf = if ownedBuf then buffer.create(totalBytes) else scratch.acquire(totalBytes)
 	local aBuf = a.buf
 
 	if isContiguousView(a) then
+		-- Skip separate NaN pre-scan; NaN entries are caught during pivot search
 		buffer.copy(workBuf, 0, aBuf, a.offset * ELEM_BYTES, totalBytes)
-		local off = 0
-		while off < totalBytes do
-			local val = buffer.readf64(workBuf, off)
-			if val ~= val then
-				scratch.release(workBuf)
-				error("LU factorization failed: input matrix contains NaN")
-			end
-			off += ELEM_BYTES
-		end
 	else
 		local aBaseBytes = a.offset * ELEM_BYTES
 		local aRowStep = a.rowStride * ELEM_BYTES
@@ -54,12 +47,7 @@ local function factorizeInternal(a: MatrixView, allowSingular: boolean): PackedL
 		for r = 0, n - 1 do
 			local srcOff = aBaseBytes + r * aRowStep
 			for _ = 0, n - 1 do
-				local val = buffer.readf64(aBuf, srcOff)
-				if val ~= val then
-					scratch.release(workBuf)
-					error("LU factorization failed: input matrix contains NaN")
-				end
-				buffer.writef64(workBuf, dstOff, val)
+				buffer.writef64(workBuf, dstOff, buffer.readf64(aBuf, srcOff))
 				srcOff += aColStep
 				dstOff += ELEM_BYTES
 			end
@@ -77,10 +65,24 @@ local function factorizeInternal(a: MatrixView, allowSingular: boolean): PackedL
 		local kColByte = k * ELEM_BYTES
 		local pivotRow = k
 		local colOff = rowKByte + kColByte
-		local maxAbs = math.abs(buffer.readf64(workBuf, colOff))
+		local v0 = buffer.readf64(workBuf, colOff)
+		if v0 ~= v0 then
+			if not ownedBuf then
+				scratch.release(workBuf)
+			end
+			error(string.format("LU factorization failed: NaN detected at column %d", k + 1))
+		end
+		local maxAbs = math.abs(v0)
 		colOff += nBytes
 		for i = k + 1, n - 1 do
-			local cand = math.abs(buffer.readf64(workBuf, colOff))
+			local vi = buffer.readf64(workBuf, colOff)
+			if vi ~= vi then
+				if not ownedBuf then
+					scratch.release(workBuf)
+				end
+				error(string.format("LU factorization failed: NaN detected at column %d", k + 1))
+			end
+			local cand = math.abs(vi)
 			if cand > maxAbs then
 				maxAbs = cand
 				pivotRow = i
@@ -88,13 +90,10 @@ local function factorizeInternal(a: MatrixView, allowSingular: boolean): PackedL
 			colOff += nBytes
 		end
 
-		if maxAbs ~= maxAbs then
-			scratch.release(workBuf)
-			error(string.format("LU factorization failed: NaN pivot at column %d", k + 1))
-		end
-
 		if maxAbs < PIVOT_EPS then
-			scratch.release(workBuf)
+			if not ownedBuf then
+				scratch.release(workBuf)
+			end
 			if allowSingular then
 				return nil
 			end
@@ -168,7 +167,13 @@ local function factorizeInternal(a: MatrixView, allowSingular: boolean): PackedL
 end
 
 function lu.factorize(a: MatrixView): PackedLU
-	local packed = factorizeInternal(a, false)
+	local packed = factorizeInternal(a, false, false)
+	assert(packed ~= nil, "LU factorization failed unexpectedly")
+	return packed
+end
+
+function lu.factorizeOwned(a: MatrixView): PackedLU
+	local packed = factorizeInternal(a, false, true)
 	assert(packed ~= nil, "LU factorization failed unexpectedly")
 	return packed
 end
@@ -206,7 +211,7 @@ function lu.solvePackedInto(out: MatrixView, packed: PackedLU, b: MatrixView): (
 	local nBytes = n * ELEM_BYTES
 	local nrhsBytes = nrhs * ELEM_BYTES
 
-	local xBuf = scratch.acquire(n * nrhsBytes)
+	local xBuf = scratch.slot(32, n * nrhsBytes)
 	local bBuf = b.buf
 	local bBaseBytes = b.offset * ELEM_BYTES
 	local bRowStep = b.rowStride * ELEM_BYTES
@@ -305,16 +310,137 @@ function lu.solvePackedInto(out: MatrixView, packed: PackedLU, b: MatrixView): (
 			end
 		end
 	end
-
-	scratch.release(xBuf)
 end
 
-function lu.det(a: MatrixView): number
-	local packed = factorizeInternal(a, true)
-	if packed == nil then
-		return 0
+-- LAPACK dgetri-style matrix inversion from packed LU (does not mutate packed.buf).
+-- 1) trti2: invert upper triangular U in-place on workBuf (row-major 4-way unrolled)
+-- 2) solve X * L = U^{-1} from right to left (row-major 4-way unrolled dot products)
+-- 3) apply inverse column permutation P: A^{-1} = X * P
+function lu.invertPacked(packed: PackedLU): buffer
+	local n = packed.n
+	local nBytes = n * ELEM_BYTES
+	local totalBytes = n * nBytes
+	local piv = packed.piv
+
+	local workBuf = scratch.slot(40, totalBytes)
+	buffer.copy(workBuf, 0, packed.buf, 0, totalBytes)
+	local wBuf = scratch.slot(41, nBytes)
+
+	-- 1) trti2: U <- U^{-1} (upper triangle of workBuf)
+	for i = n - 1, 0, -1 do
+		local rowI = i * nBytes
+		local diagOff = rowI + i * ELEM_BYTES
+		local invUii = 1 / buffer.readf64(workBuf, diagOff)
+		buffer.writef64(workBuf, diagOff, invUii)
+
+		local rem = n - 1 - i
+		if rem > 0 then
+			local remBytes = rem * ELEM_BYTES
+			buffer.fill(wBuf, 0, 0, remBytes)
+
+			for k = i + 1, n - 1 do
+				local uik = buffer.readf64(workBuf, rowI + k * ELEM_BYTES)
+				if uik ~= 0 then
+					local kLen = n - k
+					local kBytes = kLen * ELEM_BYTES
+					local k4Bytes = (kLen - (kLen % 4)) * ELEM_BYTES
+					local uOff = k * nBytes + k * ELEM_BYTES
+					local wOff = (k - i - 1) * ELEM_BYTES
+					local wEnd4 = wOff + k4Bytes
+					local wEnd = wOff + kBytes
+					while wOff < wEnd4 do
+						buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + uik * buffer.readf64(workBuf, uOff))
+						buffer.writef64(wBuf, wOff + 8, buffer.readf64(wBuf, wOff + 8) + uik * buffer.readf64(workBuf, uOff + 8))
+						buffer.writef64(wBuf, wOff + 16, buffer.readf64(wBuf, wOff + 16) + uik * buffer.readf64(workBuf, uOff + 16))
+						buffer.writef64(wBuf, wOff + 24, buffer.readf64(wBuf, wOff + 24) + uik * buffer.readf64(workBuf, uOff + 24))
+						wOff += 32
+						uOff += 32
+					end
+					while wOff < wEnd do
+						buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + uik * buffer.readf64(workBuf, uOff))
+						wOff += ELEM_BYTES
+						uOff += ELEM_BYTES
+					end
+				end
+			end
+
+			local negInvUii = -invUii
+			local dstOff = diagOff + ELEM_BYTES
+			local wOff = 0
+			while wOff < remBytes do
+				buffer.writef64(workBuf, dstOff, negInvUii * buffer.readf64(wBuf, wOff))
+				dstOff += ELEM_BYTES
+				wOff += ELEM_BYTES
+			end
+		end
 	end
 
+	-- 2) Right-side triangular solve: X * L = U^{-1} (columns j = n-2 down to 0)
+	for j = n - 2, 0, -1 do
+		local jColByte = j * ELEM_BYTES
+		local len = n - 1 - j
+		local lenBytes = len * ELEM_BYTES
+		local len4Bytes = (len - (len % 4)) * ELEM_BYTES
+
+		-- Copy column j's subdiagonal L[j+1..n-1, j] into contiguous wBuf and zero it in workBuf
+		local colOff = (j + 1) * nBytes + jColByte
+		local wOff = 0
+		for _ = 0, len - 1 do
+			buffer.writef64(wBuf, wOff, buffer.readf64(workBuf, colOff))
+			buffer.writef64(workBuf, colOff, 0)
+			colOff += nBytes
+			wOff += ELEM_BYTES
+		end
+
+		local jNextByte = jColByte + ELEM_BYTES
+		for i = 0, n - 1 do
+			local rowI = i * nBytes
+			local xOff = rowI + jNextByte
+			wOff = 0
+			local s0, s1, s2, s3 = 0, 0, 0, 0
+			while wOff < len4Bytes do
+				s0 += buffer.readf64(workBuf, xOff) * buffer.readf64(wBuf, wOff)
+				s1 += buffer.readf64(workBuf, xOff + 8) * buffer.readf64(wBuf, wOff + 8)
+				s2 += buffer.readf64(workBuf, xOff + 16) * buffer.readf64(wBuf, wOff + 16)
+				s3 += buffer.readf64(workBuf, xOff + 24) * buffer.readf64(wBuf, wOff + 24)
+				xOff += 32
+				wOff += 32
+			end
+			local sum = (s0 + s1) + (s2 + s3)
+			while wOff < lenBytes do
+				sum += buffer.readf64(workBuf, xOff) * buffer.readf64(wBuf, wOff)
+				xOff += ELEM_BYTES
+				wOff += ELEM_BYTES
+			end
+			local ijOff = rowI + jColByte
+			buffer.writef64(workBuf, ijOff, buffer.readf64(workBuf, ijOff) - sum)
+		end
+	end
+
+	-- 3) Apply column permutation: A^{-1}[i, piv[j]-1] = X[i, j]
+	local invBuf = buffer.create(totalBytes)
+	for j = 0, n - 1 do
+		local dstColByte = (piv[j + 1] - 1) * ELEM_BYTES
+		local srcOff = j * ELEM_BYTES
+		local dstOff = dstColByte
+		for _ = 0, n - 1 do
+			buffer.writef64(invBuf, dstOff, buffer.readf64(workBuf, srcOff))
+			srcOff += nBytes
+			dstOff += nBytes
+		end
+	end
+
+	return invBuf
+end
+
+function lu.inv(a: MatrixView): buffer
+	local packed = lu.factorize(a)
+	local invBuf = lu.invertPacked(packed)
+	lu.releasePacked(packed)
+	return invBuf
+end
+
+function lu.detPacked(packed: PackedLU): number
 	local n = packed.n
 	local luBuf = packed.buf
 	local prod = packed.sign
@@ -324,7 +450,16 @@ function lu.det(a: MatrixView): number
 		prod *= buffer.readf64(luBuf, dOff)
 		dOff += diagStep
 	end
-	scratch.release(luBuf)
+	return prod
+end
+
+function lu.det(a: MatrixView): number
+	local packed = factorizeInternal(a, true, false)
+	if packed == nil then
+		return 0
+	end
+	local prod = lu.detPacked(packed)
+	scratch.release(packed.buf)
 	return prod
 end
 

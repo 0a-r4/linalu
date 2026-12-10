@@ -1,6 +1,7 @@
 --!strict
 
 local Matrix = require("../src/Matrix")
+local blas = require("../src/kernels/blas")
 local scratch = require("../src/kernels/scratch")
 
 local EPS_STRICT = 1e-12
@@ -197,6 +198,34 @@ local function testCoreAndViews(): ()
 		assertThrows(function() Matrix.from2D({}) end, "from2D empty")
 		assertThrows(function() Matrix.from2D({ { 1, 2 }, { 3 } }) end, "from2D jagged")
 	end
+
+	-- getUnchecked / setUnchecked & scratch.slot
+	do
+		local M = Matrix.from2D({
+			{ 1, 2, 3 },
+			{ 4, 5, 6 },
+		})
+		for r = 1, 2 do
+			for c = 1, 3 do
+				assert(M:getUnchecked(r, c) == M:get(r, c), "getUnchecked contiguous mismatch")
+			end
+		end
+		M:setUnchecked(2, 3, -99.5)
+		assert(M:get(2, 3) == -99.5, "setUnchecked contiguous failed")
+
+		local Mt = M:transpose()
+		assert(Mt:getUnchecked(3, 2) == -99.5, "getUnchecked transposed mismatch")
+		Mt:setUnchecked(1, 2, 123.25)
+		assert(M:get(2, 1) == 123.25, "setUnchecked transposed failed")
+
+		local b1 = scratch.slot(99, 128)
+		assert(buffer.len(b1) >= 128, "scratch.slot size too small")
+		local b2 = scratch.slot(99, 64)
+		assert(b2 == b1, "scratch.slot must reuse existing buffer when large enough")
+		local b3 = scratch.slot(99, 512)
+		assert(buffer.len(b3) >= 512, "scratch.slot must grow when minBytes exceeds current size")
+		scratch.clear()
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -327,6 +356,101 @@ local function testBLAS(): ()
 
 		assertThrows(function() A:dot(B) end, "dot non-vector")
 		assertThrows(function() Matrix.zeros(1, 3):dot(Matrix.zeros(1, 4)) end, "dot length mismatch")
+	end
+
+	-- Numerical equivalence: gemmFastInto vs gemmNaiveInto across all fast-paths, tails, and KC tiles
+	do
+		local function makeDetMatrix(rows: number, cols: number, seed: number): Matrix.Matrix
+			local m = Matrix.zeros(rows, cols)
+			local s = seed
+			for r = 1, rows do
+				for c = 1, cols do
+					s = (s * 1664525 + 1013904223) % 4294967296
+					m:setUnchecked(r, c, (s / 2147483648) - 1.0)
+				end
+			end
+			return m
+		end
+
+		local cases = {
+			{ m = 3, p = 3, n = 3, label = "3x3 contiguous fast-path" },
+			{ m = 4, p = 4, n = 4, label = "4x4 contiguous fast-path" },
+			{ m = 8, p = 16, n = 16, label = "8x16 single block" },
+			{ m = 16, p = 16, n = 16, label = "16x16 exact" },
+			{ m = 21, p = 67, n = 39, label = "21x67x39 all 6 tail regions + multi-KC" },
+			{ m = 70, p = 70, n = 70, label = "70x70 multi-KC" },
+		}
+
+		for idx, tc in cases do
+			local A = makeDetMatrix(tc.m, tc.p, 1000 + idx * 17)
+			local B = makeDetMatrix(tc.p, tc.n, 2000 + idx * 31)
+			local outFast = Matrix.zeros(tc.m, tc.n)
+			local outNaive = Matrix.zeros(tc.m, tc.n)
+			blas.gemmFastInto(outFast, A, B)
+			blas.gemmNaiveInto(outNaive, A, B)
+			assertMatricesNear(outFast, outNaive, "gemmFast vs naive: " .. tc.label, EPS_NUMERICAL)
+		end
+
+		-- Zero-copy B^T path (column-major contiguous B) with multi-KC
+		do
+			local A = makeDetMatrix(21, 70, 3001)
+			local Borig = makeDetMatrix(39, 70, 3002)
+			local Bt = Borig:transpose()
+			local outFast = Matrix.zeros(21, 39)
+			local outNaive = Matrix.zeros(21, 39)
+			blas.gemmFastInto(outFast, A, Bt)
+			blas.gemmNaiveInto(outNaive, A, Bt)
+			assertMatricesNear(outFast, outNaive, "gemmFast vs naive: A * B^T multi-KC", EPS_NUMERICAL)
+		end
+
+		-- Non-contiguous A, B, and out views with multi-KC (p = 70 > KC)
+		do
+			local Abig = makeDetMatrix(25, 74, 4001)
+			local Bbig = makeDetMatrix(74, 43, 4002)
+			local As = Abig:slice(2, 3, 22, 72) -- 21x70 non-contiguous
+			local Bs = Bbig:slice(2, 3, 71, 41) -- 70x39 non-contiguous
+			local canvasFast = Matrix.zeros(45, 25)
+			local canvasNaive = Matrix.zeros(45, 25)
+			local outFast = canvasFast:slice(3, 2, 41, 22):transpose() -- 21x39 non-contiguous
+			local outNaive = canvasNaive:slice(3, 2, 41, 22):transpose()
+			assert(not As:isContiguous() and not Bs:isContiguous() and not outFast:isContiguous(), "views must be non-contiguous")
+			blas.gemmFastInto(outFast, As, Bs)
+			blas.gemmNaiveInto(outNaive, As, Bs)
+			assertMatricesNear(outFast, outNaive, "gemmFast vs naive: non-contiguous A, B, out multi-KC", EPS_NUMERICAL)
+		end
+
+		-- Step 5: f32 vector SIMD GEMM vs f64 mulInto (tolerance < 1e-5)
+		local EPS_F32 = 1e-5
+		local simdCases = {
+			{ m = 3, p = 3, n = 3, label = "3x3 small fallback" },
+			{ m = 13, p = 17, n = 23, label = "13x17x23 non-multiple of 3/12" },
+			{ m = 29, p = 19, n = 41, label = "29x19x41 all 7 SIMD regions" },
+			{ m = 64, p = 64, n = 64, label = "64x64 square" },
+		}
+		for idx, tc in simdCases do
+			local A = makeDetMatrix(tc.m, tc.p, 5000 + idx * 13)
+			local B = makeDetMatrix(tc.p, tc.n, 6000 + idx * 29)
+			local outF64 = Matrix.zeros(tc.m, tc.n)
+			local outF32 = Matrix.zeros(tc.m, tc.n)
+			Matrix.mulInto(outF64, A, B)
+			Matrix.mulFastF32Into(outF32, A, B)
+			assertMatricesNear(outF32, outF64, "mulFastF32Into vs f64: " .. tc.label, EPS_F32)
+		end
+
+		-- Non-contiguous A, B, and out views with mulFastF32Into & mulFastF32
+		do
+			local Abig = makeDetMatrix(35, 25, 6501)
+			local Bbig = makeDetMatrix(25, 45, 6502)
+			local As = Abig:slice(2, 3, 30, 21) -- 29x19 non-contiguous
+			local Bs = Bbig:slice(2, 2, 20, 42) -- 19x41 non-contiguous
+			local canvasF32 = Matrix.zeros(45, 35)
+			local outF32 = canvasF32:slice(2, 2, 42, 30):transpose() -- 29x41 non-contiguous
+			local outF64 = Matrix.zeros(29, 41)
+			Matrix.mulInto(outF64, As, Bs)
+			Matrix.mulFastF32Into(outF32, As, Bs)
+			assertMatricesNear(outF32, outF64, "mulFastF32Into non-contiguous views", EPS_F32)
+			assertMatricesNear(As:mulFastF32(Bs), outF64, "mulFastF32 allocating API", EPS_F32)
+		end
 	end
 end
 
@@ -461,6 +585,46 @@ local function testLUAndSolvers(): ()
 		assertThrows(function() rect:det() end, "non-square det()")
 		assertThrows(function() Matrix.solve(rect, b3) end, "non-square solve()")
 		assertThrows(function() Matrix.solve(Matrix.eye(3), Matrix.zeros(4, 1)) end, "solve rhs rows mismatch")
+	end
+
+	-- Step 4: getri inv, solveInto, and reusable LUFactor (16x16)
+	do
+		local n = 16
+		local A = Matrix.zeros(n, n)
+		local b = Matrix.zeros(n, 3)
+		local s = 12345
+		for r = 1, n do
+			for c = 1, n do
+				s = (s * 1664525 + 1013904223) % 4294967296
+				local v = (s / 2147483648) - 1.0
+				if r == c then
+					v += 6.0
+				end
+				A:setUnchecked(r, c, v)
+			end
+			for k = 1, 3 do
+				s = (s * 1664525 + 1013904223) % 4294967296
+				b:setUnchecked(r, k, (s / 2147483648) - 1.0)
+			end
+		end
+
+		local Ainv = A:inv()
+		assertMatricesNear(A * Ainv, Matrix.eye(n), "16x16 getri A * A:inv() == I")
+		assertMatricesNear(Ainv * A, Matrix.eye(n), "16x16 getri A:inv() * A == I")
+
+		local xOut = Matrix.zeros(n, 3)
+		local origBuf = xOut.buf
+		Matrix.solveInto(xOut, A, b)
+		assert(xOut.buf == origBuf, "solveInto must reuse output buffer")
+		assertMatricesNear(A * xOut, b, "16x16 solveInto A * x == b")
+
+		local factor = A:luFactor()
+		local xFac = Matrix.zeros(n, 3)
+		factor:solveInto(xFac, b)
+		assertMatricesNear(xFac, xOut, "LUFactor:solveInto == Matrix.solveInto")
+		assertMatricesNear(factor:solve(b), xOut, "LUFactor:solve == Matrix.solveInto")
+		assertMatricesNear(factor:inv(), Ainv, "LUFactor:inv == Matrix:inv")
+		assertNear(factor:det(), A:det(), "LUFactor:det == Matrix:det", 1e-6)
 	end
 end
 
@@ -620,6 +784,62 @@ local function testCholeskyAndQR(): ()
 		assertThrows(function() Matrix.lstsq(Matrix.zeros(4, 2), Matrix.zeros(3, 1)) end, "lstsq rows mismatch")
 		local rankDef = Matrix.from2D({ { 1, 2 }, { 2, 4 }, { 3, 6 } })
 		assertThrows(function() Matrix.lstsq(rankDef, Matrix.from2D({ { 1 }, { 2 }, { 3 } })) end, "lstsq rank-deficient")
+	end
+
+	-- Step 4: choleskySolveInto, CholeskyFactor, lstsqInto, and compressed-v QR (20x12)
+	do
+		local n = 16
+		local R = Matrix.zeros(n, n)
+		local b = Matrix.zeros(n, 2)
+		local s = 54321
+		for r = 1, n do
+			for c = 1, n do
+				s = (s * 1664525 + 1013904223) % 4294967296
+				R:setUnchecked(r, c, (s / 2147483648) - 1.0)
+			end
+			for k = 1, 2 do
+				s = (s * 1664525 + 1013904223) % 4294967296
+				b:setUnchecked(r, k, (s / 2147483648) - 1.0)
+			end
+		end
+		local SPD = R * R:transpose()
+		for i = 1, n do
+			SPD:setUnchecked(i, i, SPD:getUnchecked(i, i) + n)
+		end
+
+		local xOut = Matrix.zeros(n, 2)
+		local origBuf = xOut.buf
+		Matrix.choleskySolveInto(xOut, SPD, b)
+		assert(xOut.buf == origBuf, "choleskySolveInto must reuse output buffer")
+		assertMatricesNear(SPD * xOut, b, "16x16 choleskySolveInto SPD * x == b")
+
+		local cFactor = SPD:choleskyFactor()
+		local xFac = Matrix.zeros(n, 2)
+		cFactor:solveInto(xFac, b)
+		assertMatricesNear(xFac, xOut, "CholeskyFactor:solveInto == choleskySolveInto")
+		assertMatricesNear(cFactor:solve(b), xOut, "CholeskyFactor:solve == choleskySolveInto")
+
+		local A20 = Matrix.zeros(20, 12)
+		local b20 = Matrix.zeros(20, 2)
+		for r = 1, 20 do
+			for c = 1, 12 do
+				s = (s * 1664525 + 1013904223) % 4294967296
+				A20:setUnchecked(r, c, (s / 2147483648) - 1.0)
+			end
+			for k = 1, 2 do
+				s = (s * 1664525 + 1013904223) % 4294967296
+				b20:setUnchecked(r, k, (s / 2147483648) - 1.0)
+			end
+		end
+		local qrRes = A20:qr()
+		assertMatricesNear(qrRes.Q:transpose() * qrRes.Q, Matrix.eye(12), "20x12 QR Q^T * Q == I")
+		assertMatricesNear(qrRes.Q * qrRes.R, A20, "20x12 QR Q * R == A")
+
+		local xLst = Matrix.zeros(12, 2)
+		local lstBuf = xLst.buf
+		Matrix.lstsqInto(xLst, A20, b20)
+		assert(xLst.buf == lstBuf, "lstsqInto must reuse output buffer")
+		assertMatricesNear(A20:transpose() * (b20 - A20 * xLst), Matrix.zeros(12, 2), "20x12 lstsqInto normal eq")
 	end
 end
 
@@ -985,6 +1205,38 @@ local function testEigenAndSVD(): ()
 		verifySVDAndPinv(view, 3, "3x3 strided invertible")
 		assertMatricesNear(view:pinv(), view:inv(), "invertible pinv == inv")
 	end
+
+	-- Step 3: Large (n > 8) Householder tridiagonal + STEQR eigh, and bidiagonal + BDSQR svd
+	do
+		local function makeDet(rows: number, cols: number, seed: number): Matrix.Matrix
+			local m = Matrix.zeros(rows, cols)
+			local s = seed
+			for r = 1, rows do
+				for c = 1, cols do
+					s = (s * 1664525 + 1013904223) % 4294967296
+					m:setUnchecked(r, c, (s / 2147483648) - 1.0)
+				end
+			end
+			return m
+		end
+
+		-- n = 16 and n = 24 symmetric eigh (Householder + STEQR)
+		for _, n in { 16, 24 } do
+			local R = makeDet(n, n, 7000 + n)
+			local S = 0.5 * (R + R:transpose())
+			verifyEigh(S, string.format("%dx%d symmetric tridiag+steqr", n, n))
+		end
+
+		-- n > 8 SVD: square 16x16, tall 20x12, wide 12x20, rank-deficient 14x14 (rank 9)
+		verifySVDAndPinv(makeDet(16, 16, 8001), 16, "16x16 bidiag+bdsqr square")
+		verifySVDAndPinv(makeDet(20, 12, 8002), 12, "20x12 bidiag+bdsqr tall")
+		verifySVDAndPinv(makeDet(12, 20, 8003), 12, "12x20 bidiag+bdsqr wide")
+
+		local L14 = makeDet(14, 9, 8004)
+		local R14 = makeDet(9, 14, 8005)
+		local rankDef14 = L14 * R14
+		verifySVDAndPinv(rankDef14, 9, "14x14 bidiag+bdsqr rank-9")
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -1030,4 +1282,6 @@ print(string.format("Result: %d/%d sections passed in %.2f ms", passedCount, #se
 if #failures > 0 then
 	error(string.format("Test suite failed (%d section(s)):\n- %s", #failures, table.concat(failures, "\n- ")))
 end
+
+return true
 

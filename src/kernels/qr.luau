@@ -1,5 +1,6 @@
 --!strict
 --!native
+--!optimize 2
 
 local blas = require("./blas")
 local scratch = require("./scratch")
@@ -11,7 +12,6 @@ local RANK_EPS = 1e-12
 
 type HouseholderData = {
 	rBuf: buffer,
-	vBuf: buffer,
 	betasBuf: buffer,
 	m: number,
 	n: number,
@@ -24,12 +24,8 @@ local function isContiguousView(v: MatrixView): boolean
 	return (v.cols <= 1 or v.colStride == 1) and (v.rows <= 1 or v.rowStride == v.cols)
 end
 
-local function releaseHouseholder(h: HouseholderData): ()
-	scratch.release(h.rBuf)
-	scratch.release(h.vBuf)
-	scratch.release(h.betasBuf)
-end
-
+-- Stores R in upper triangle of rBuf (m x n) and Householder reflector tails v_p[1..m-p-1]
+-- in strictly lower triangle of rBuf (v_p[0] = 1 implicit), eliminating separate vBuf allocation.
 local function householderDecompose(a: MatrixView): HouseholderData
 	local m = a.rows
 	local n = a.cols
@@ -38,7 +34,7 @@ local function householderDecompose(a: MatrixView): HouseholderData
 	local nBytes = n * ELEM_BYTES
 	local totalBytes = m * nBytes
 
-	local rBuf = scratch.acquire(totalBytes)
+	local rBuf = scratch.slot(35, totalBytes)
 	local aBuf = a.buf
 
 	if isContiguousView(a) then
@@ -47,7 +43,6 @@ local function householderDecompose(a: MatrixView): HouseholderData
 		while off < totalBytes do
 			local val = buffer.readf64(rBuf, off)
 			if val ~= val then
-				scratch.release(rBuf)
 				error("QR factorization failed: input matrix contains NaN")
 			end
 			off += ELEM_BYTES
@@ -62,7 +57,6 @@ local function householderDecompose(a: MatrixView): HouseholderData
 			for _ = 0, n - 1 do
 				local val = buffer.readf64(aBuf, srcOff)
 				if val ~= val then
-					scratch.release(rBuf)
 					error("QR factorization failed: input matrix contains NaN")
 				end
 				buffer.writef64(rBuf, dstOff, val)
@@ -72,16 +66,16 @@ local function householderDecompose(a: MatrixView): HouseholderData
 		end
 	end
 
-	-- Pack Householder vectors contiguously: row p of vBuf (numCols x m) stores v_p[0..m-p-1]
-	local vBuf = scratch.acquire(numCols * mBytes)
-	local betasBuf = scratch.acquire(numCols * ELEM_BYTES)
-	local wBuf = scratch.acquire(nBytes)
+	local betasBuf = scratch.slot(36, numCols * ELEM_BYTES)
+	local vTmp = scratch.slot(37, mBytes)
+	local wBuf = scratch.slot(38, nBytes)
 
 	for p = 0, numCols - 1 do
 		local ppOff = p * nBytes + p * ELEM_BYTES
+		local len = m - p
 		local maxAbs = 0
 		local colOff = ppOff
-		for _ = p, m - 1 do
+		for _ = 0, len - 1 do
 			local av = math.abs(buffer.readf64(rBuf, colOff))
 			if av > maxAbs then
 				maxAbs = av
@@ -90,13 +84,11 @@ local function householderDecompose(a: MatrixView): HouseholderData
 		end
 
 		local beta = 0
-		local vRowBase = p * mBytes
-
 		if maxAbs > 0 then
 			local invMax = 1 / maxAbs
 			local sumSq = 0
 			colOff = ppOff
-			for _ = p, m - 1 do
+			for _ = 0, len - 1 do
 				local scaled = buffer.readf64(rBuf, colOff) * invMax
 				sumSq += scaled * scaled
 				colOff += nBytes
@@ -104,72 +96,79 @@ local function householderDecompose(a: MatrixView): HouseholderData
 			local normX = maxAbs * math.sqrt(sumSq)
 
 			local x0 = buffer.readf64(rBuf, ppOff)
-			local sign = if x0 >= 0 then 1 else -1
-			local alpha = -sign * normX
+			local alpha = if x0 >= 0 then -normX else normX
 			local v0 = x0 - alpha
 
-			buffer.writef64(vBuf, vRowBase, v0)
-			local vNormSq = v0 * v0
-			local vOff = vRowBase + ELEM_BYTES
-			colOff = ppOff + nBytes
-			for _ = p + 1, m - 1 do
-				local xi = buffer.readf64(rBuf, colOff)
-				buffer.writef64(vBuf, vOff, xi)
-				vNormSq += xi * xi
-				vOff += ELEM_BYTES
-				colOff += nBytes
-			end
-
-			beta = 2 / vNormSq
-
 			buffer.writef64(rBuf, ppOff, alpha)
-			colOff = ppOff + nBytes
-			for _ = p + 1, m - 1 do
-				buffer.writef64(rBuf, colOff, 0)
-				colOff += nBytes
-			end
-
-			-- Row-major update: w = v^T * R[p..m-1, p+1..n-1], then R -= (beta * v) * w^T
-			local wCols = n - p - 1
-			if wCols > 0 then
-				local wBytes = wCols * ELEM_BYTES
-				buffer.fill(wBuf, 0, 0, wBytes)
-
-				local pNextByte = (p + 1) * ELEM_BYTES
-				vOff = vRowBase
-				local rRowStart = p * nBytes + pNextByte
-				for _ = p, m - 1 do
-					local vi = buffer.readf64(vBuf, vOff)
-					if vi ~= 0 then
-						local rOff = rRowStart
-						local wOff = 0
-						while wOff < wBytes do
-							local cur = buffer.readf64(wBuf, wOff)
-							buffer.writef64(wBuf, wOff, cur + vi * buffer.readf64(rBuf, rOff))
-							wOff += ELEM_BYTES
-							rOff += ELEM_BYTES
-						end
-					end
+			if math.abs(v0) > 0 then
+				local invV0 = 1 / v0
+				buffer.writef64(vTmp, 0, 1)
+				local tailNormSq = 0
+				local vOff = ELEM_BYTES
+				colOff = ppOff + nBytes
+				for _ = 1, len - 1 do
+					local vi = buffer.readf64(rBuf, colOff) * invV0
+					buffer.writef64(rBuf, colOff, vi)
+					buffer.writef64(vTmp, vOff, vi)
+					tailNormSq += vi * vi
 					vOff += ELEM_BYTES
-					rRowStart += nBytes
+					colOff += nBytes
 				end
+				beta = 2 / (1 + tailNormSq)
 
-				vOff = vRowBase
-				rRowStart = p * nBytes + pNextByte
-				for _ = p, m - 1 do
-					local scale = beta * buffer.readf64(vBuf, vOff)
-					if scale ~= 0 then
-						local rOff = rRowStart
-						local wOff = 0
-						while wOff < wBytes do
-							local cur = buffer.readf64(rBuf, rOff)
-							buffer.writef64(rBuf, rOff, cur - scale * buffer.readf64(wBuf, wOff))
-							wOff += ELEM_BYTES
-							rOff += ELEM_BYTES
+				-- 4-way unrolled row-major update: w = v^T * R, then R -= (beta * v) * w^T
+				local wCols = n - p - 1
+				if wCols > 0 then
+					local wBytes = wCols * ELEM_BYTES
+					local w4Bytes = (wCols - (wCols % 4)) * ELEM_BYTES
+					buffer.fill(wBuf, 0, 0, wBytes)
+
+					local pNextByte = (p + 1) * ELEM_BYTES
+					local rRowStart = p * nBytes + pNextByte
+					for r = 0, len - 1 do
+						local vi = buffer.readf64(vTmp, r * ELEM_BYTES)
+						if vi ~= 0 then
+							local rOff = rRowStart
+							local wOff = 0
+							while wOff < w4Bytes do
+								buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + vi * buffer.readf64(rBuf, rOff))
+								buffer.writef64(wBuf, wOff + 8, buffer.readf64(wBuf, wOff + 8) + vi * buffer.readf64(rBuf, rOff + 8))
+								buffer.writef64(wBuf, wOff + 16, buffer.readf64(wBuf, wOff + 16) + vi * buffer.readf64(rBuf, rOff + 16))
+								buffer.writef64(wBuf, wOff + 24, buffer.readf64(wBuf, wOff + 24) + vi * buffer.readf64(rBuf, rOff + 24))
+								wOff += 32
+								rOff += 32
+							end
+							while wOff < wBytes do
+								buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + vi * buffer.readf64(rBuf, rOff))
+								wOff += ELEM_BYTES
+								rOff += ELEM_BYTES
+							end
 						end
+						rRowStart += nBytes
 					end
-					vOff += ELEM_BYTES
-					rRowStart += nBytes
+
+					rRowStart = p * nBytes + pNextByte
+					for r = 0, len - 1 do
+						local scale = beta * buffer.readf64(vTmp, r * ELEM_BYTES)
+						if scale ~= 0 then
+							local rOff = rRowStart
+							local wOff = 0
+							while wOff < w4Bytes do
+								buffer.writef64(rBuf, rOff, buffer.readf64(rBuf, rOff) - scale * buffer.readf64(wBuf, wOff))
+								buffer.writef64(rBuf, rOff + 8, buffer.readf64(rBuf, rOff + 8) - scale * buffer.readf64(wBuf, wOff + 8))
+								buffer.writef64(rBuf, rOff + 16, buffer.readf64(rBuf, rOff + 16) - scale * buffer.readf64(wBuf, wOff + 16))
+								buffer.writef64(rBuf, rOff + 24, buffer.readf64(rBuf, rOff + 24) - scale * buffer.readf64(wBuf, wOff + 24))
+								wOff += 32
+								rOff += 32
+							end
+							while wOff < wBytes do
+								buffer.writef64(rBuf, rOff, buffer.readf64(rBuf, rOff) - scale * buffer.readf64(wBuf, wOff))
+								wOff += ELEM_BYTES
+								rOff += ELEM_BYTES
+							end
+						end
+						rRowStart += nBytes
+					end
 				end
 			end
 		end
@@ -177,11 +176,8 @@ local function householderDecompose(a: MatrixView): HouseholderData
 		buffer.writef64(betasBuf, p * ELEM_BYTES, beta)
 	end
 
-	scratch.release(wBuf)
-
 	return {
 		rBuf = rBuf,
-		vBuf = vBuf,
 		betasBuf = betasBuf,
 		m = m,
 		n = n,
@@ -195,6 +191,7 @@ function qr.factorize(a: MatrixView): (buffer, buffer, number)
 	local n = h.n
 	local k = h.k
 	local mBytes = m * ELEM_BYTES
+	local nBytes = n * ELEM_BYTES
 	local kBytes = k * ELEM_BYTES
 
 	local qBuf = buffer.create(m * kBytes)
@@ -205,62 +202,84 @@ function qr.factorize(a: MatrixView): (buffer, buffer, number)
 		dOff += diagStep
 	end
 
-	local vBuf = h.vBuf
+	local rBuf = h.rBuf
 	local betasBuf = h.betasBuf
-	local wBuf = scratch.acquire(kBytes)
+	local vTmp = scratch.slot(37, mBytes)
+	local wBuf = scratch.slot(38, kBytes)
 
 	for p = k - 1, 0, -1 do
 		local beta = buffer.readf64(betasBuf, p * ELEM_BYTES)
 		if beta ~= 0 then
+			local len = m - p
+			buffer.writef64(vTmp, 0, 1)
+			local colOff = (p + 1) * nBytes + p * ELEM_BYTES
+			local vOff = ELEM_BYTES
+			for _ = 1, len - 1 do
+				buffer.writef64(vTmp, vOff, buffer.readf64(rBuf, colOff))
+				vOff += ELEM_BYTES
+				colOff += nBytes
+			end
+
 			local wCols = k - p
 			local wBytes = wCols * ELEM_BYTES
+			local w4Bytes = (wCols - (wCols % 4)) * ELEM_BYTES
 			buffer.fill(wBuf, 0, 0, wBytes)
 
-			local vRowBase = p * mBytes
 			local pColByte = p * ELEM_BYTES
-			local vOff = vRowBase
 			local qRowStart = p * kBytes + pColByte
-			for _ = p, m - 1 do
-				local vi = buffer.readf64(vBuf, vOff)
+			for r = 0, len - 1 do
+				local vi = buffer.readf64(vTmp, r * ELEM_BYTES)
 				if vi ~= 0 then
 					local qOff = qRowStart
 					local wOff = 0
+					while wOff < w4Bytes do
+						buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + vi * buffer.readf64(qBuf, qOff))
+						buffer.writef64(wBuf, wOff + 8, buffer.readf64(wBuf, wOff + 8) + vi * buffer.readf64(qBuf, qOff + 8))
+						buffer.writef64(wBuf, wOff + 16, buffer.readf64(wBuf, wOff + 16) + vi * buffer.readf64(qBuf, qOff + 16))
+						buffer.writef64(wBuf, wOff + 24, buffer.readf64(wBuf, wOff + 24) + vi * buffer.readf64(qBuf, qOff + 24))
+						wOff += 32
+						qOff += 32
+					end
 					while wOff < wBytes do
-						local cur = buffer.readf64(wBuf, wOff)
-						buffer.writef64(wBuf, wOff, cur + vi * buffer.readf64(qBuf, qOff))
+						buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + vi * buffer.readf64(qBuf, qOff))
 						wOff += ELEM_BYTES
 						qOff += ELEM_BYTES
 					end
 				end
-				vOff += ELEM_BYTES
 				qRowStart += kBytes
 			end
 
-			vOff = vRowBase
 			qRowStart = p * kBytes + pColByte
-			for _ = p, m - 1 do
-				local scale = beta * buffer.readf64(vBuf, vOff)
+			for r = 0, len - 1 do
+				local scale = beta * buffer.readf64(vTmp, r * ELEM_BYTES)
 				if scale ~= 0 then
 					local qOff = qRowStart
 					local wOff = 0
+					while wOff < w4Bytes do
+						buffer.writef64(qBuf, qOff, buffer.readf64(qBuf, qOff) - scale * buffer.readf64(wBuf, wOff))
+						buffer.writef64(qBuf, qOff + 8, buffer.readf64(qBuf, qOff + 8) - scale * buffer.readf64(wBuf, wOff + 8))
+						buffer.writef64(qBuf, qOff + 16, buffer.readf64(qBuf, qOff + 16) - scale * buffer.readf64(wBuf, wOff + 16))
+						buffer.writef64(qBuf, qOff + 24, buffer.readf64(qBuf, qOff + 24) - scale * buffer.readf64(wBuf, wOff + 24))
+						wOff += 32
+						qOff += 32
+					end
 					while wOff < wBytes do
-						local cur = buffer.readf64(qBuf, qOff)
-						buffer.writef64(qBuf, qOff, cur - scale * buffer.readf64(wBuf, wOff))
+						buffer.writef64(qBuf, qOff, buffer.readf64(qBuf, qOff) - scale * buffer.readf64(wBuf, wOff))
 						wOff += ELEM_BYTES
 						qOff += ELEM_BYTES
 					end
 				end
-				vOff += ELEM_BYTES
 				qRowStart += kBytes
 			end
 		end
 	end
 
-	scratch.release(wBuf)
-
-	local rOutBuf = buffer.create(k * n * ELEM_BYTES)
-	buffer.copy(rOutBuf, 0, h.rBuf, 0, k * n * ELEM_BYTES)
-	releaseHouseholder(h)
+	-- Copy upper triangle R (k x n) only; lower triangle stays 0 from buffer.create
+	local rOutBuf = buffer.create(k * nBytes)
+	for r = 0, k - 1 do
+		local rowOff = r * nBytes + r * ELEM_BYTES
+		buffer.copy(rOutBuf, rowOff, rBuf, rowOff, (n - r) * ELEM_BYTES)
+	end
 
 	return qBuf, rOutBuf, k
 end
@@ -283,9 +302,10 @@ function qr.lstsqInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 	local mBytes = m * ELEM_BYTES
 	local nBytes = n * ELEM_BYTES
 	local nrhsBytes = nrhs * ELEM_BYTES
+	local nrhs4Bytes = (nrhs - (nrhs % 4)) * ELEM_BYTES
 	local qtbTotalBytes = m * nrhsBytes
 
-	local qtbBuf = scratch.acquire(qtbTotalBytes)
+	local qtbBuf = scratch.slot(39, qtbTotalBytes)
 	local bBuf = b.buf
 
 	if isContiguousView(b) then
@@ -294,8 +314,6 @@ function qr.lstsqInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 		while off < qtbTotalBytes do
 			local val = buffer.readf64(qtbBuf, off)
 			if val ~= val then
-				scratch.release(qtbBuf)
-				releaseHouseholder(h)
 				error("QR lstsq failed: rhs contains NaN")
 			end
 			off += ELEM_BYTES
@@ -310,8 +328,6 @@ function qr.lstsqInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 			for _ = 0, nrhs - 1 do
 				local val = buffer.readf64(bBuf, srcOff)
 				if val ~= val then
-					scratch.release(qtbBuf)
-					releaseHouseholder(h)
 					error("QR lstsq failed: rhs contains NaN")
 				end
 				buffer.writef64(qtbBuf, dstOff, val)
@@ -321,63 +337,78 @@ function qr.lstsqInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 		end
 	end
 
-	local vBuf = h.vBuf
+	local rBuf = h.rBuf
 	local betasBuf = h.betasBuf
-	local wBuf = scratch.acquire(nrhsBytes)
+	local vTmp = scratch.slot(37, mBytes)
+	local wBuf = scratch.slot(38, nrhsBytes)
 
 	for p = 0, n - 1 do
 		local beta = buffer.readf64(betasBuf, p * ELEM_BYTES)
 		if beta ~= 0 then
+			local len = m - p
+			buffer.writef64(vTmp, 0, 1)
+			local colOff = (p + 1) * nBytes + p * ELEM_BYTES
+			local vOff = ELEM_BYTES
+			for _ = 1, len - 1 do
+				buffer.writef64(vTmp, vOff, buffer.readf64(rBuf, colOff))
+				vOff += ELEM_BYTES
+				colOff += nBytes
+			end
+
 			buffer.fill(wBuf, 0, 0, nrhsBytes)
-			local vRowBase = p * mBytes
-			local vOff = vRowBase
 			local qRowStart = p * nrhsBytes
-			for _ = p, m - 1 do
-				local vi = buffer.readf64(vBuf, vOff)
+			for r = 0, len - 1 do
+				local vi = buffer.readf64(vTmp, r * ELEM_BYTES)
 				if vi ~= 0 then
 					local qOff = qRowStart
 					local wOff = 0
+					while wOff < nrhs4Bytes do
+						buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + vi * buffer.readf64(qtbBuf, qOff))
+						buffer.writef64(wBuf, wOff + 8, buffer.readf64(wBuf, wOff + 8) + vi * buffer.readf64(qtbBuf, qOff + 8))
+						buffer.writef64(wBuf, wOff + 16, buffer.readf64(wBuf, wOff + 16) + vi * buffer.readf64(qtbBuf, qOff + 16))
+						buffer.writef64(wBuf, wOff + 24, buffer.readf64(wBuf, wOff + 24) + vi * buffer.readf64(qtbBuf, qOff + 24))
+						wOff += 32
+						qOff += 32
+					end
 					while wOff < nrhsBytes do
-						local cur = buffer.readf64(wBuf, wOff)
-						buffer.writef64(wBuf, wOff, cur + vi * buffer.readf64(qtbBuf, qOff))
+						buffer.writef64(wBuf, wOff, buffer.readf64(wBuf, wOff) + vi * buffer.readf64(qtbBuf, qOff))
 						wOff += ELEM_BYTES
 						qOff += ELEM_BYTES
 					end
 				end
-				vOff += ELEM_BYTES
 				qRowStart += nrhsBytes
 			end
 
-			vOff = vRowBase
 			qRowStart = p * nrhsBytes
-			for _ = p, m - 1 do
-				local scale = beta * buffer.readf64(vBuf, vOff)
+			for r = 0, len - 1 do
+				local scale = beta * buffer.readf64(vTmp, r * ELEM_BYTES)
 				if scale ~= 0 then
 					local qOff = qRowStart
 					local wOff = 0
+					while wOff < nrhs4Bytes do
+						buffer.writef64(qtbBuf, qOff, buffer.readf64(qtbBuf, qOff) - scale * buffer.readf64(wBuf, wOff))
+						buffer.writef64(qtbBuf, qOff + 8, buffer.readf64(qtbBuf, qOff + 8) - scale * buffer.readf64(wBuf, wOff + 8))
+						buffer.writef64(qtbBuf, qOff + 16, buffer.readf64(qtbBuf, qOff + 16) - scale * buffer.readf64(wBuf, wOff + 16))
+						buffer.writef64(qtbBuf, qOff + 24, buffer.readf64(qtbBuf, qOff + 24) - scale * buffer.readf64(wBuf, wOff + 24))
+						wOff += 32
+						qOff += 32
+					end
 					while wOff < nrhsBytes do
-						local cur = buffer.readf64(qtbBuf, qOff)
-						buffer.writef64(qtbBuf, qOff, cur - scale * buffer.readf64(wBuf, wOff))
+						buffer.writef64(qtbBuf, qOff, buffer.readf64(qtbBuf, qOff) - scale * buffer.readf64(wBuf, wOff))
 						wOff += ELEM_BYTES
 						qOff += ELEM_BYTES
 					end
 				end
-				vOff += ELEM_BYTES
 				qRowStart += nrhsBytes
 			end
 		end
 	end
 
-	scratch.release(wBuf)
-
 	-- Row-oriented back substitution: R[0..n-1, 0..n-1] * x = (Q^T b)[0..n-1]
-	local rBuf = h.rBuf
 	for i = n - 1, 0, -1 do
 		local rRowByte = i * nBytes
 		local rii = buffer.readf64(rBuf, rRowByte + i * ELEM_BYTES)
 		if math.abs(rii) < RANK_EPS or rii ~= rii then
-			scratch.release(qtbBuf)
-			releaseHouseholder(h)
 			error(
 				string.format(
 					"QR lstsq failed: matrix is rank-deficient (|R(%d,%d)| = %.3e < %.1e)",
@@ -435,9 +466,6 @@ function qr.lstsqInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 			end
 		end
 	end
-
-	scratch.release(qtbBuf)
-	releaseHouseholder(h)
 end
 
 return qr

@@ -1,0 +1,152 @@
+name: Publish Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.1-pre.1 or v0.1.1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Test & Verify Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rokit
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sSf https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
+
+      - name: Install toolchain
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: rokit install
+
+      - name: Run tests
+        run: lute run tests/run_all.luau
+
+      - name: Verify release version
+        id: version
+        shell: bash
+        run: |
+          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+
+          WALLY_VER=$(grep -E '^version\s*=' wally.toml | head -n1 | sed -E 's/^version\s*=\s*"([^"]+)".*/\1/')
+          PESDE_VER=$(grep -E '^version\s*=' pesde.toml | head -n1 | sed -E 's/^version\s*=\s*"([^"]+)".*/\1/')
+
+          echo "Tag version:   $VERSION"
+          echo "wally.toml:    $WALLY_VER"
+          echo "pesde.toml:    $PESDE_VER"
+
+          if [[ "${{ github.event_name }}" == "push" || -n "${{ github.event.inputs.tag }}" ]]; then
+            if [[ "$WALLY_VER" != "$VERSION" || "$PESDE_VER" != "$VERSION" ]]; then
+              echo "::error::Version mismatch! Tag is '$VERSION', wally.toml is '$WALLY_VER', pesde.toml is '$PESDE_VER'."
+              exit 1
+            fi
+          fi
+
+          if [[ "$WALLY_VER" != "$PESDE_VER" ]]; then
+            echo "::error::wally.toml ($WALLY_VER) and pesde.toml ($PESDE_VER) versions do not match."
+            exit 1
+          fi
+
+          echo "version=$WALLY_VER" >> "$GITHUB_OUTPUT"
+          if [[ "$WALLY_VER" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish-wally:
+    name: Publish to Wally
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rokit
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sSf https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
+
+      - name: Install toolchain
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: rokit install
+
+      - name: Configure Wally auth & publish
+        env:
+          WALLY_TOKEN: ${{ secrets.WALLY_TOKEN }}
+        run: |
+          if [[ -z "$WALLY_TOKEN" ]]; then
+            echo "::error::WALLY_TOKEN secret is not set."
+            exit 1
+          fi
+          mkdir -p "$HOME/.wally"
+          cat > "$HOME/.wally/auth.toml" <<EOF
+          [tokens]
+          "https://api.wally.run/" = "$WALLY_TOKEN"
+          EOF
+          wally publish
+
+  publish-pesde:
+    name: Publish to Pesde
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rokit
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sSf https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
+
+      - name: Install toolchain
+        env:
+          GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+        run: rokit install
+
+      - name: Authenticate & publish to Pesde
+        env:
+          PESDE_TOKEN: ${{ secrets.PESDE_TOKEN }}
+        run: |
+          if [[ -z "$PESDE_TOKEN" ]]; then
+            echo "::error::PESDE_TOKEN secret is not set."
+            exit 1
+          fi
+          pesde auth login --token "$PESDE_TOKEN"
+          pesde publish -y
+
+  github-release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, publish-wally, publish-pesde]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true

@@ -4,6 +4,8 @@ local Matrix = require("@self/Matrix")
 
 export type MatrixData = Matrix.MatrixData
 export type Matrix = Matrix.Matrix
+export type LUFactor = Matrix.LUFactor
+export type CholeskyFactor = Matrix.CholeskyFactor
 export type LUResult = Matrix.LUResult
 export type QRResult = Matrix.QRResult
 export type EighResult = Matrix.EighResult

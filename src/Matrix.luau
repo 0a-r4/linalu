@@ -1,7 +1,9 @@
 --!strict
 --!native
+--!optimize 2
 
 local blas = require("./kernels/blas")
+local blasSimd = require("./kernels/blas_simd")
 local cholesky = require("./kernels/cholesky")
 local eigen = require("./kernels/eigen")
 local lu = require("./kernels/lu")
@@ -10,7 +12,6 @@ local scratch = require("./kernels/scratch")
 local svd = require("./kernels/svd")
 
 local ELEM_BYTES = 8
-local FAST_GEMM_THRESHOLD = 64
 
 local function isPositiveInt(n: number): boolean
 	return n >= 1 and n == math.floor(n) and n < math.huge
@@ -38,6 +39,12 @@ end
 local Matrix = {}
 Matrix.__index = Matrix
 
+local LUFactorMT = {}
+LUFactorMT.__index = LUFactorMT
+
+local CholeskyFactorMT = {}
+CholeskyFactorMT.__index = CholeskyFactorMT
+
 export type MatrixData = {
 	buf: buffer,
 	rows: number,
@@ -48,6 +55,20 @@ export type MatrixData = {
 }
 
 export type Matrix = typeof(setmetatable({} :: MatrixData, Matrix))
+
+export type LUFactorData = {
+	packed: lu.PackedLU,
+	n: number,
+}
+
+export type LUFactor = typeof(setmetatable({} :: LUFactorData, LUFactorMT))
+
+export type CholeskyFactorData = {
+	lBuf: buffer,
+	n: number,
+}
+
+export type CholeskyFactor = typeof(setmetatable({} :: CholeskyFactorData, CholeskyFactorMT))
 
 export type LUResult = {
 	L: Matrix,
@@ -159,6 +180,16 @@ function Matrix.set(self: Matrix, r: number, c: number, value: number): ()
 	assertIndex(r, self.rows, "row")
 	assertIndex(c, self.cols, "col")
 
+	local byteOffset = (self.offset + (r - 1) * self.rowStride + (c - 1) * self.colStride) * ELEM_BYTES
+	buffer.writef64(self.buf, byteOffset, value)
+end
+
+function Matrix.getUnchecked(self: Matrix, r: number, c: number): number
+	local byteOffset = (self.offset + (r - 1) * self.rowStride + (c - 1) * self.colStride) * ELEM_BYTES
+	return buffer.readf64(self.buf, byteOffset)
+end
+
+function Matrix.setUnchecked(self: Matrix, r: number, c: number, value: number): ()
 	local byteOffset = (self.offset + (r - 1) * self.rowStride + (c - 1) * self.colStride) * ELEM_BYTES
 	buffer.writef64(self.buf, byteOffset, value)
 end
@@ -336,11 +367,41 @@ function Matrix.mulInto(out: Matrix, a: Matrix, b: Matrix): Matrix
 	if out.buf == a.buf or out.buf == b.buf then
 		error("Matrix.mulInto: output buffer must not alias input buffers")
 	end
-	if out.rows * out.cols >= FAST_GEMM_THRESHOLD then
-		blas.gemmFastInto(out, a, b)
-	else
-		blas.gemmNaiveInto(out, a, b)
+	blas.gemmFastInto(out, a, b)
+	return out
+end
+
+function Matrix.mulFastF32Into(out: Matrix, a: Matrix, b: Matrix): Matrix
+	if a.cols ~= b.rows then
+		error(
+			string.format(
+				"Matrix dimension mismatch: cannot multiply (%dx%d) by (%dx%d)",
+				a.rows,
+				a.cols,
+				b.rows,
+				b.cols
+			)
+		)
 	end
+	if out.rows ~= a.rows or out.cols ~= b.cols then
+		error(
+			string.format(
+				"Matrix dimension mismatch: output for (%dx%d) * (%dx%d) must be (%dx%d), got (%dx%d)",
+				a.rows,
+				a.cols,
+				b.rows,
+				b.cols,
+				a.rows,
+				b.cols,
+				out.rows,
+				out.cols
+			)
+		)
+	end
+	if out.buf == a.buf or out.buf == b.buf then
+		error("Matrix.mulFastF32Into: output buffer must not alias input buffers")
+	end
+	blasSimd.gemmFastF32Into(out, a, b)
 	return out
 end
 
@@ -396,11 +457,24 @@ function Matrix.mul(self: Matrix, other: Matrix): Matrix
 		)
 	end
 	local out = Matrix.zeros(self.rows, other.cols)
-	if out.rows * out.cols >= FAST_GEMM_THRESHOLD then
-		blas.gemmFastInto(out, self, other)
-	else
-		blas.gemmNaiveInto(out, self, other)
+	blas.gemmFastInto(out, self, other)
+	return out
+end
+
+function Matrix.mulFastF32(self: Matrix, other: Matrix): Matrix
+	if self.cols ~= other.rows then
+		error(
+			string.format(
+				"Matrix dimension mismatch: cannot multiply (%dx%d) by (%dx%d)",
+				self.rows,
+				self.cols,
+				other.rows,
+				other.cols
+			)
+		)
 	end
+	local out = Matrix.zeros(self.rows, other.cols)
+	blasSimd.gemmFastF32Into(out, self, other)
 	return out
 end
 
@@ -439,6 +513,62 @@ local function assertSquare(m: Matrix, opName: string): ()
 	end
 end
 
+function LUFactorMT.solveInto(self: LUFactor, out: Matrix, b: Matrix): Matrix
+	local n = self.n
+	if n ~= b.rows then
+		error(string.format("Matrix dimension mismatch: cannot solve (%dx%d) * x = (%dx%d)", n, n, b.rows, b.cols))
+	end
+	if out.rows ~= n or out.cols ~= b.cols then
+		error(string.format("Matrix dimension mismatch: solveInto output must be (%dx%d), got (%dx%d)", n, b.cols, out.rows, out.cols))
+	end
+	lu.solvePackedInto(out, self.packed, b)
+	return out
+end
+
+function LUFactorMT.solve(self: LUFactor, b: Matrix): Matrix
+	local x = Matrix.zeros(self.n, b.cols)
+	return self:solveInto(x, b)
+end
+
+function LUFactorMT.inv(self: LUFactor): Matrix
+	local n = self.n
+	local invBuf = lu.invertPacked(self.packed)
+	return createView(invBuf, n, n, 0, n, 1)
+end
+
+function LUFactorMT.det(self: LUFactor): number
+	return lu.detPacked(self.packed)
+end
+
+function CholeskyFactorMT.solveInto(self: CholeskyFactor, out: Matrix, b: Matrix): Matrix
+	local n = self.n
+	if n ~= b.rows then
+		error(string.format("Matrix dimension mismatch: cannot choleskySolve (%dx%d) * x = (%dx%d)", n, n, b.rows, b.cols))
+	end
+	if out.rows ~= n or out.cols ~= b.cols then
+		error(string.format("Matrix dimension mismatch: choleskySolveInto output must be (%dx%d), got (%dx%d)", n, b.cols, out.rows, out.cols))
+	end
+	cholesky.solveFromLInto(out, self.lBuf, n, b)
+	return out
+end
+
+function CholeskyFactorMT.solve(self: CholeskyFactor, b: Matrix): Matrix
+	local x = Matrix.zeros(self.n, b.cols)
+	return self:solveInto(x, b)
+end
+
+function Matrix.luFactor(self: Matrix): LUFactor
+	assertSquare(self, "luFactor")
+	local packed = lu.factorizeOwned(self)
+	return setmetatable({ packed = packed, n = packed.n } :: LUFactorData, LUFactorMT)
+end
+
+function Matrix.choleskyFactor(self: Matrix): CholeskyFactor
+	assertSquare(self, "choleskyFactor")
+	local lBuf = cholesky.factorize(self)
+	return setmetatable({ lBuf = lBuf, n = self.rows } :: CholeskyFactorData, CholeskyFactorMT)
+end
+
 function Matrix.lu(self: Matrix): LUResult
 	assertSquare(self, "lu")
 	local packed = lu.factorize(self)
@@ -455,21 +585,27 @@ function Matrix.lu(self: Matrix): LUResult
 	}
 end
 
+function Matrix.solveInto(out: Matrix, A: Matrix, b: Matrix): Matrix
+	assertSquare(A, "solveInto")
+	if A.rows ~= b.rows then
+		error(string.format("Matrix dimension mismatch: cannot solve (%dx%d) * x = (%dx%d)", A.rows, A.cols, b.rows, b.cols))
+	end
+	if out.rows ~= A.rows or out.cols ~= b.cols then
+		error(string.format("Matrix dimension mismatch: solveInto output must be (%dx%d), got (%dx%d)", A.rows, b.cols, out.rows, out.cols))
+	end
+	local packed = lu.factorize(A)
+	lu.solvePackedInto(out, packed, b)
+	lu.releasePacked(packed)
+	return out
+end
+
 function Matrix.solve(A: Matrix, b: Matrix): Matrix
 	assertSquare(A, "solve")
 	if A.rows ~= b.rows then
-		error(
-			string.format(
-				"Matrix dimension mismatch: cannot solve (%dx%d) * x = (%dx%d)",
-				A.rows,
-				A.cols,
-				b.rows,
-				b.cols
-			)
-		)
+		error(string.format("Matrix dimension mismatch: cannot solve (%dx%d) * x = (%dx%d)", A.rows, A.cols, b.rows, b.cols))
 	end
-	local packed = lu.factorize(A)
 	local x = Matrix.zeros(A.rows, b.cols)
+	local packed = lu.factorize(A)
 	lu.solvePackedInto(x, packed, b)
 	lu.releasePacked(packed)
 	return x
@@ -477,8 +613,9 @@ end
 
 function Matrix.inv(self: Matrix): Matrix
 	assertSquare(self, "inv")
-	local identity = Matrix.eye(self.rows)
-	return Matrix.solve(self, identity)
+	local n = self.rows
+	local invBuf = lu.inv(self)
+	return createView(invBuf, n, n, 0, n, 1)
 end
 
 function Matrix.det(self: Matrix): number
@@ -493,18 +630,22 @@ function Matrix.cholesky(self: Matrix): Matrix
 	return createView(lBuf, n, n, 0, n, 1)
 end
 
+function Matrix.choleskySolveInto(out: Matrix, A: Matrix, b: Matrix): Matrix
+	assertSquare(A, "choleskySolveInto")
+	if A.rows ~= b.rows then
+		error(string.format("Matrix dimension mismatch: cannot choleskySolve (%dx%d) * x = (%dx%d)", A.rows, A.cols, b.rows, b.cols))
+	end
+	if out.rows ~= A.rows or out.cols ~= b.cols then
+		error(string.format("Matrix dimension mismatch: choleskySolveInto output must be (%dx%d), got (%dx%d)", A.rows, b.cols, out.rows, out.cols))
+	end
+	cholesky.solveInto(out, A, b)
+	return out
+end
+
 function Matrix.choleskySolve(A: Matrix, b: Matrix): Matrix
 	assertSquare(A, "choleskySolve")
 	if A.rows ~= b.rows then
-		error(
-			string.format(
-				"Matrix dimension mismatch: cannot choleskySolve (%dx%d) * x = (%dx%d)",
-				A.rows,
-				A.cols,
-				b.rows,
-				b.cols
-			)
-		)
+		error(string.format("Matrix dimension mismatch: cannot choleskySolve (%dx%d) * x = (%dx%d)", A.rows, A.cols, b.rows, b.cols))
 	end
 	local x = Matrix.zeros(A.rows, b.cols)
 	cholesky.solveInto(x, A, b)
@@ -517,6 +658,20 @@ function Matrix.qr(self: Matrix): QRResult
 		Q = createView(qBuf, self.rows, k, 0, k, 1),
 		R = createView(rBuf, k, self.cols, 0, self.cols, 1),
 	}
+end
+
+function Matrix.lstsqInto(out: Matrix, A: Matrix, b: Matrix): Matrix
+	if A.rows < A.cols then
+		error(string.format("Matrix dimension mismatch: lstsq requires rows >= cols, got (%dx%d)", A.rows, A.cols))
+	end
+	if A.rows ~= b.rows then
+		error(string.format("Matrix dimension mismatch: cannot solve lstsq (%dx%d) * x ~= (%dx%d)", A.rows, A.cols, b.rows, b.cols))
+	end
+	if out.rows ~= A.cols or out.cols ~= b.cols then
+		error(string.format("Matrix dimension mismatch: lstsqInto output must be (%dx%d), got (%dx%d)", A.cols, b.cols, out.rows, out.cols))
+	end
+	qr.lstsqInto(out, A, b)
+	return out
 end
 
 function Matrix.lstsq(A: Matrix, b: Matrix): Matrix
@@ -565,8 +720,7 @@ function Matrix.svd(self: Matrix): SVDResult
 end
 
 function Matrix.rank(self: Matrix, tol: number?): number
-	local res = self:svd()
-	local S = res.S
+	local S = svd.singularValues(self)
 	local threshold = if tol ~= nil then tol else math.max(self.rows, self.cols) * S[1] * 1e-12
 	local r = 0
 	for _, sigma in S do
@@ -578,8 +732,7 @@ function Matrix.rank(self: Matrix, tol: number?): number
 end
 
 function Matrix.cond(self: Matrix): number
-	local res = self:svd()
-	local S = res.S
+	local S = svd.singularValues(self)
 	local sMax = S[1]
 	local sMin = S[#S]
 	if sMax == 0 or sMin <= 0 then

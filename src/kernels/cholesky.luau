@@ -1,5 +1,6 @@
 --!strict
 --!native
+--!optimize 2
 
 local blas = require("./blas")
 local scratch = require("./scratch")
@@ -144,7 +145,7 @@ function cholesky.solveFromLInto(out: MatrixView, lBuf: buffer, n: number, b: Ma
 	local nBytes = n * ELEM_BYTES
 	local nrhsBytes = nrhs * ELEM_BYTES
 	local totalXBytes = n * nrhsBytes
-	local xBuf = scratch.acquire(totalXBytes)
+	local xBuf = scratch.slot(33, totalXBytes)
 
 	-- Copy b into contiguous xBuf
 	local bBuf = b.buf
@@ -246,18 +247,15 @@ function cholesky.solveFromLInto(out: MatrixView, lBuf: buffer, n: number, b: Ma
 			end
 		end
 	end
-
-	scratch.release(xBuf)
 end
 
 function cholesky.solveInto(out: MatrixView, a: MatrixView, b: MatrixView): ()
 	local n = a.rows
 	local totalBytes = n * n * ELEM_BYTES
-	local lBuf = scratch.acquire(totalBytes)
+	local lBuf = scratch.slot(34, totalBytes)
 	buffer.fill(lBuf, 0, 0, totalBytes)
-	factorizeIntoBuffer(a, lBuf, true)
+	factorizeIntoBuffer(a, lBuf, false)
 	cholesky.solveFromLInto(out, lBuf, n, b)
-	scratch.release(lBuf)
 end
 
 return cholesky
