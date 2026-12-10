@@ -1,6 +1,6 @@
 # API Overview & Types
 
-All public APIs of `linalu` are exposed through the `Matrix` module (`src/Matrix.luau`).
+All public APIs of `Linalu` are exposed through the `Matrix` module (`src/Matrix.luau`).
 
 ## Conventions
 

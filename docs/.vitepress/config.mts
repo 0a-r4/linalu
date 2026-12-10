@@ -3,16 +3,23 @@ import { defineConfig } from 'vitepress'
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   lang: 'en-US',
-  title: 'linalu',
-  description: 'High-performance general-purpose linear algebra library for Luau',
+  title: 'Linalu',
+  description: 'A performance-oriented linear algebra library for Luau.',
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
     nav: [
       { text: 'Home', link: '/' },
+      { text: 'Getting Started', link: '/getting-started' },
       { text: 'API Reference', link: '/api/' }
     ],
 
     sidebar: [
+      {
+        text: 'Guide',
+        items: [
+          { text: 'Getting Started', link: '/getting-started' }
+        ]
+      },
       {
         text: 'API Reference',
         items: [

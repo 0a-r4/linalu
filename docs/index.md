@@ -2,24 +2,21 @@
 layout: home
 
 hero:
-  name: "linalu"
+  name: "Linalu"
   text: "Luau Linear Algebra Library"
-  tagline: High-performance, zero-dependency general-purpose matrix computation library built on f64 buffers
+  tagline: High-Performance Linear Algebra Library for Luau.
   actions:
     - theme: brand
+      text: Getting Started
+      link: /getting-started
+    - theme: alt
       text: API Reference
       link: /api/
-    - theme: alt
-      text: View Constructors
-      link: /api/constructors
 
 features:
-  - title: Runtime-Agnostic & Zero Dependencies
-    details: Built solely on the Luau standard library (buffer, math, table, string), running identically on both Roblox and Lute runtimes.
-  - title: f64 Strided View Architecture
-    details: Uses 64-bit floating-point (f64) buffers with strided views (offset, rowStride, colStride) for zero-copy transpose and slicing.
-  - title: Numerically Stable Decompositions & Zero-Allocation Ops
-    details: Provides LU, Cholesky, QR, Eigh, and SVD decompositions and linear solvers, plus in-place (*Into) methods for real-time loops.
----
-
-
+  - title: Native buffer storage
+    details: Uses flat f64 buffers instead of nested Lua tables, built for --!native codegen.
+  - title: Zero-copy views & low GC
+    details: Strided transpose and slice without copying memory, paired with scratch buffer pooling and in-place (*Into) APIs.
+  - title: Complete solver suite
+    details: Ships with LU, Cholesky, QR, eigh, svd, solve, lstsq, and pinv in dependency-free --!strict Luau (runs on Roblox and Lune).
